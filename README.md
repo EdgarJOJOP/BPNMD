@@ -198,12 +198,26 @@ I (1268) BpnmdPowerLog:   t=301s v=4090mV 89%  chg=0
 
 ### 6.1 长时间抓日志（自动截断）
 
-`serial_tail.py` 会把串口写进文件，超过 64 KB 只保留最近 32 KB，不会撑爆磁盘：
+`tools/serial_tail.py` 会把串口写进文件，超过 64 KB 只保留最近 32 KB，不会撑爆磁盘：
 
 ```powershell
+# 用 ESP-IDF 自带的 Python（已装 pyserial）
 D:\html\esp32-s3\espressif-tools\python_env\idf6.1_py3.13_env\Scripts\python.exe ^
-  D:\kicad\deepseek\bps3\serial_tail.py COM3
+  tools\serial_tail.py COM3
 ```
+
+按 `Ctrl+C` 停止。停止后端口才会释放，否则 `idf.py flash` 会报 `could not open port 'COM3'`。
+
+### 6.2 其他验证脚本
+
+| 脚本 | 用途 |
+|---|---|
+| `tools/serial_tail.py` | 长时抓日志 + 文件自动截断 |
+| `tools/reset_read.py` | 复位后读指定时长的日志（按关键词过滤） |
+| `tools/audit_spectrum.py` | 复算 20–800 Hz 带限频响与能量分布（依赖同目录 `bpnmd_ref.py`） |
+| `tools/battery_model_check.py` | 电池自学习模型 19 项穷举验证（与本固件 C 实现逐行对应） |
+| `tools/glyph_check.py` | 核对字号字库是否覆盖 UI 与播报用到的全部汉字 |
+| `tools/check_c.py` | C/C++ 括号与注释平衡快速检查 |
 
 ---
 
@@ -212,7 +226,7 @@ D:\html\esp32-s3\espressif-tools\python_env\idf6.1_py3.13_env\Scripts\python.exe
 ```
 main/
 ├── bpnmd/                        ← 本项目核心（不依赖 Application）
-│   ├── bpnmd_dsp.c/.h            噪声生成（混沌 + 带限滤波）
+│   ├── bpnmd_dsp.c/.h            噪声生成（混沌 + 4 阶 Butterworth 带限）
 │   ├── bpnmd_service.cc/.h       音频任务、上采样、音量、TTS 混音
 │   ├── bpnmd_tts.cc/.h           esp-tts 封装（合成 → 8 kHz PCM → 播放）
 │   ├── bpnmd_battery.cc/.h       电池自学习模型 + NVS
@@ -222,10 +236,13 @@ main/
 │   ├── bpnmd_selftest.cc/.h      逐分支穷举自检（默认关）
 │   ├── bpnmd_app.cc              启动入口
 │   └── assets/esp_tts_voice_data_xiaole.dat   TTS 音色（打进 assets 分区）
-├── boards/bpnmd-1.54tft/         ← 板级：引脚、按键、屏幕、功放
+├── boards/bpnmd-1.54tft/         ← 板级：引脚、按键、屏幕、功放、电池 ADC
 ├── audio/                        ← 上游 codec 抽象（本固件只用 NoAudioCodecSimplex）
 ├── display/                      ← 上游 LVGL 端口
 └── main.cc                       ← CONFIG_BOARD_TYPE_BPNMD_1_54TFT 时进 bpnmd_app_main()
+
+tools/                            ← 主机侧验证与抓日志脚本（不参与构建）
+MIGRATION_PLAN.md                 ← 技术档案：架构、音频链路复盘、踩坑记录
 ```
 
 ---
