@@ -1,0 +1,82 @@
+#ifndef BPNMD_BATTERY_H
+#define BPNMD_BATTERY_H
+
+#include <cstdint>
+
+/**
+ * BpnmdBatteryModel — 自学习锂电池电量模型
+ *
+ * 为什么需要它：固定"电压→百分比"表只在一种电芯上成立。换一块电池
+ * （不同容量、不同正极体系、不同内阻）或换一台设备（不同分压比、
+ * 不同负载电流）后，同一张表会系统性偏几格到十几格。
+ *
+ * 手机的做法是"库仑计 + 满放满充端点学习 + 静置 OCV 修正"。本板没有
+ * 电流采样电阻，所以只做后两项：
+ *
+ *   1. 形状固定：锂电的 OCV-SOC 曲线形状由化学体系决定，跨电芯高度一致，
+ *      用一张归一化表描述（x = 0 空 .. 1 满）。
+ *   2. 端点自学习：把"确实充满"和"确实放空"时观测到的电压记下来，
+ *      作为这张表的 x=1 与 x=0。换电池后只要完整充放一次，映射就自动重标定。
+ *   3. 静置 OCV 修正：充电器拔掉、电压稳定（无负载纹波）时，电压最接近开路
+ *      电压，用它和当前估计做互补滤波，慢慢把误差拉回来。
+ *   4. 补电锁：满充后锁 100%，直到电压跌到 full-60 mV 才允许下降，
+ *      避免"充着电 99/100 来回跳"。
+ *
+ * 学到的参数写 NVS（命名空间 bbat），跨重启、跨换电池都保留；参数变化
+ * < 5 mV 不写 flash，避免擦写寿命被日志级更新耗光。
+ */
+class BpnmdBatteryModel {
+public:
+    static BpnmdBatteryModel& GetInstance();
+
+    /* 从 NVS 载入学习结果；没有历史时用锂电通用默认值（4.20 V / 3.30 V）。 */
+    void Init();
+
+    /* 喂一个采样，返回校准后的电量百分比 0..100。 */
+    int Update(int mv, bool charging);
+
+    int percent() const { return percent_; }
+    int full_mv() const { return full_mv_; }
+    int empty_mv() const { return empty_mv_; }
+    int samples() const { return samples_; }
+    /* 是否至少学到过一个端点（否则用的是默认区间） */
+    bool learned_full() const { return learned_full_; }
+    bool learned_empty() const { return learned_empty_; }
+    /* 最近一次是否有参数更新（用于打日志） */
+    bool just_learned() const { return just_learned_; }
+
+private:
+    BpnmdBatteryModel() = default;
+
+    int CurvePercent(int mv) const;
+    void Save();
+    void Load();
+
+    /* 学习区间（默认值给常见 4.2 V 锂电；学习后按实测端点替换） */
+    int full_mv_ = 4200;
+    int empty_mv_ = 3300;
+
+    int percent_ = -1;
+    int samples_ = 0;
+    bool learned_full_ = false;
+    bool learned_empty_ = false;
+    bool just_learned_ = false;
+
+    /* 满充锁 */
+    bool full_lock_ = false;
+
+    /* 静置判定：记录上一次采样用于算电压变化率 */
+    int last_mv_ = 0;
+    int stable_ms_ = 0;          /* 电压"几乎没变"累计时长 */
+    int64_t last_us_ = 0;
+
+    /* 满充候选计数（连续满足条件才认定充满） */
+    int full_candidate_ = 0;
+
+    bool nvs_ready_ = false;
+    bool dirty_ = false;
+    int saved_full_mv_ = 0;
+    int saved_empty_mv_ = 0;
+};
+
+#endif  // BPNMD_BATTERY_H

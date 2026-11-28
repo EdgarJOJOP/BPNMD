@@ -1,0 +1,20 @@
+tmp/
+components/
+managed_components/
+build/
+dist/
+.vscode/
+.devcontainer/
+sdkconfig.old
+.env
+releases/
+.DS_Store
+.cache
+*.pyc
+*.bin
+.clangd
+
+# 以下文件以前被忽略，本仓库改为提交，保证 clone 后可直接构建：
+#   sdkconfig               固定板型/分区/CPU 频率，避免 menuconfig 手选
+#   dependencies.lock       锁定托管组件版本，保证可复现
+#   main/assets/lang_config.h  由 scripts/gen_lang.py 生成，CMake 只引用不生成

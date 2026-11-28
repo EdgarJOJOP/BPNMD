@@ -1,0 +1,254 @@
+# 生物防护抗AI学习系统 — BPNMD-1.54TFT 固件
+
+基于 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 板级框架裁剪的**本地离线噪声掩蔽播放器**。
+上电即播放 20–800 Hz 带限随机噪声，不联网、不启动语音助手链路，只用一颗 ESP32-S3 驱动屏幕、按键、喇叭和电池管理。
+
+> 本文档只覆盖本项目的实际用法。上游 xiaozhi 的 MCP、多板卡、大模型接入等内容与本固件无关，已移除。
+
+---
+
+## 1. 硬件要求
+
+| 项 | 规格 |
+|---|---|
+| 主控 | ESP32-S3-WROOM-1 **N16R8**（16 MB Flash + 8 MB Octal PSRAM） |
+| 屏幕 | 1.54" TFT 240×240，ST7789，SPI |
+| 喇叭 | 8 Ω 1 W，I2S 数字功放（MAX98357A 类） |
+| 电池 | 500 mAh 锂电 + 充电检测（GPIO38） |
+| 按键 | BOOT（GPIO0）、VOL+（GPIO40）、VOL−（GPIO39） |
+| 连接 | USB-Serial/JTAG（与充电口共用同一个 USB 口） |
+
+引脚定义见 [`main/boards/bpnmd-1.54tft/config.h`](main/boards/bpnmd-1.54tft/config.h)，与 `xingzhi-cube-1.54tft-wifi` 一致。
+
+---
+
+## 2. 环境安装（Windows）
+
+### 2.1 需要的东西
+
+| 组件 | 版本 / 位置 |
+|---|---|
+| ESP-IDF | **v6.1**（`D:\html\esp32-s3\esp-idf`，5.x 不支持） |
+| 工具链 | `D:\html\esp32-s3\espressif-tools`（xtensa-esp-elf 15.2.0 + cmake + ninja） |
+| 构建用 Python | `D:\env\lol`（3.13.x） |
+| 串口 / 烧录用 Python | `D:\html\esp32-s3\espressif-tools\python_env\idf6.1_py3.13_env\Scripts\python.exe` |
+
+### 2.2 安装步骤
+
+1. 装 [ESP-IDF v6.1](https://github.com/espressif/esp-idf/tree/release/v6.1)（用 `release/v6.1` 分支，不要用 `v6.1` 标签，见上游 #2344）：
+
+```powershell
+git clone -b release/v6.1 --recursive https://github.com/espressif/esp-idf.git D:\html\esp32-s3\esp-idf
+```
+
+2. 装工具链到独立目录：
+
+```powershell
+$env:IDF_TOOLS_PATH="D:\html\esp32-s3\espressif-tools"
+$env:IDF_GITHUB_ASSETS="dl.espressif.cn/github_assets"
+cd D:\html\esp32-s3\esp-idf
+.\install.ps1 esp32s3
+```
+
+3. 用国内镜像时（本机已验证）：
+   - GitHub 走 `ghproxy.net`
+   - 工具链走 `dl.espressif.cn`
+   - pip 走阿里云
+   - 组件 registry **只能用** `components.espressif.com`（`.cn` 不可用）
+
+4. 构建需要的 Python 依赖（PyYAML、esp-idf-monitor 等）由 `install.ps1` 自动装进 `python_env`。
+
+---
+
+## 3. 构建
+
+每次开新终端都要先导入环境（`export.ps1` 只影响当前进程）：
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass -Force
+$env:PATH="D:\env\lol;D:\env\lol\Scripts;" + $env:PATH
+$env:IDF_TOOLS_PATH="D:\html\esp32-s3\espressif-tools"
+$env:PYTHONUTF8="1"
+$env:CMAKE_BUILD_PARALLEL_LEVEL="2"
+$env:SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3;bpnmd_board.defaults"
+. D:\html\esp32-s3\esp-idf\export.ps1
+cd D:\html\esp32-s3\xiaozhi-esp32
+idf.py build
+```
+
+成功后应看到：
+
+```
+xiaozhi.bin binary size 0x1ee130 bytes. Smallest app partition is 0x3f0000 bytes. 0x201ed0 bytes (51%) free.
+Project build complete.
+```
+
+- 首次构建会联网拉组件（`managed_components/`），约 5–10 分钟
+- 改了 `main/bpnmd/bpnmd_dsp.c` 这类文件后若发现行为没变，删 `build\esp-idf\main\CMakeFiles\__idf_main.dir\bpnmd` 强制重编（ccache 有时会留住旧 obj）
+
+---
+
+## 4. 烧录
+
+### 4.1 一条命令
+
+```powershell
+idf.py -p COM3 flash
+```
+
+输出最后应有 `Hash of data verified.` 和 `Hard resetting via RTS pin...`。
+
+### 4.2 只烧 app（不重烧 assets）
+
+改了 C/C++ 代码时：
+
+```powershell
+idf.py -p COM3 app-flash
+```
+
+改了字体/音色/资源、assets.bin 变大时才需要整包 `flash`。
+
+### 4.3 端口被占用怎么办
+
+`PermissionError(13, '拒绝访问')` 或 `Could not open COM3, the port is busy` —— 先关掉正在抓串口的窗口（`idf.py monitor`、`serial_tail.py`、串口助手都算），再重试。
+
+### 4.4 看日志
+
+```powershell
+idf.py -p COM3 monitor
+```
+
+退出按 `Ctrl+]`。不确定波特率时用 115200（USB-Serial/JTAG 实际不受波特率影响）。
+
+---
+
+## 5. 使用说明
+
+### 5.1 上电
+
+- 自动开始播放低频噪声（默认音量 **10%**）
+- 屏幕默认熄灭省电，**3 秒**无操作自动熄灭
+
+### 5.2 按键
+
+| 操作 | 效果 |
+|---|---|
+| **单击 BOOT** | 亮屏，显示电量 / 音量 / 剩余续航（**不出声**） |
+| **3 秒内连按两次 BOOT** | 亮屏 + 语音播报“电量N，可用X小时Y分”（播报时噪声淡出，播完自动恢复） |
+| **长按 BOOT 3 秒** | 关机（拉低 GPIO21，进入 deep sleep） |
+| **VOL+ / VOL−** | 音量 ±5%，屏幕同步显示 |
+
+- 双击播报从按下到出声约 **3 秒**（TTS 现场合成，80 MHz 下约 0.9× 实时）
+- 播报中再按 BOOT 会被忽略，不会叠播
+
+### 5.3 电池显示
+
+电量百分比来自**自学习模型**，不是写死的表：
+
+- 换电池不用改代码：充放几个循环后满电/放空端点会自动收敛到新电芯
+- 充电中锁定 100%，掉到 `满电 − 60 mV` 才解除（模拟手机“补电不掉格”）
+- 充电中不估算续航，屏幕显示“正在充电”
+- 精度约 ±5%（平台段），因为板上没有电流采样电阻
+
+### 5.4 电池校准建议
+
+新板或换电池后，走一遍完整循环让模型收敛：
+
+1. 充满电（插 USB 放 2–4 小时）
+2. 拔电用到自动关机附近（3.3–3.4 V）
+3. 静置 1–2 分钟（让电压回稳，触发放空端点学习）
+4. 再充满
+
+跑完一次，串口会打出 `model saved: full=41xx empty=33xx`，NVS 里就记住这块电芯了。
+
+---
+
+## 6. 串口日志解读
+
+正常运行时日志很稀疏（10 分钟约 12 行）：
+
+```
+I (1458) BpnmdApp: workpoint: out_sr=24000 dsp_sr=4000 up=6x
+I (2018) BpnmdTts: ready (voice 16000 Hz -> 8000 Hz pcm -> 4000 Hz mix, speed=1, 80000 samples)
+I (2058) BpnmdApp: power: bat=94% chg=1 dis=0, display=1, default volume=10%
+I (2078) BpnmdApp: heap: internal free 224 KB, PSRAM free 1428 KB, min internal 125 KB
+I (61478) BpnmdService: dsp 11.33 ms/block, wall 13.49 ms/block (budget 20.00 ms @ 24000Hz), 56.6% of realtime, frames=480, rms -28.9 dBFS, peak -20.4 dBFS
+I (301941) BpnmdApp: pwr bat=94% 4143mV chg=1 dis=0 vol=10% screen=0 est=-1min model=4184/3300mV L10
+```
+
+| 关键字 | 含义 |
+|---|---|
+| `workpoint` | 输出率 / DSP 率 / 上采样倍数 |
+| `dsp ... ms/block` | 每块 DSP 耗时与实时占比，>100% 就是过载 |
+| `rms / peak dBFS` | 输出电平，满幅为 0 dBFS |
+| `pwr ... est=-1min` | 充电中不估算续航 |
+| `model=4184/3300mV L10` | 学到的满电/放空端点，`L10` = 满电已学、放空未学 |
+| `BpnmdBattery: model saved` | 端点学习写入 NVS |
+| `charger plugged / unplugged` | 充电器插拔 |
+| `BpnmdPowerLog: history: N record(s)` | 上电或插回充电器时补打的放电历史 |
+
+**拔电后日志去哪了**：本板只有一个 USB 口，拔掉充电器串口就断了。放电数据会写进 NVS（环形 32 条），**插回 USB 后自动整段打印**：
+
+```
+I (1268) BpnmdBoard: charger plugged
+I (1268) BpnmdPowerLog: history: 4 record(s), oldest first
+I (1268) BpnmdPowerLog:   t=0s   v=4163mV 100% chg=1
+I (1268) BpnmdPowerLog:   t=301s v=4090mV 89%  chg=0
+```
+
+### 6.1 长时间抓日志（自动截断）
+
+`serial_tail.py` 会把串口写进文件，超过 64 KB 只保留最近 32 KB，不会撑爆磁盘：
+
+```powershell
+D:\html\esp32-s3\espressif-tools\python_env\idf6.1_py3.13_env\Scripts\python.exe ^
+  D:\kicad\deepseek\bps3\serial_tail.py COM3
+```
+
+---
+
+## 7. 目录结构
+
+```
+main/
+├── bpnmd/                        ← 本项目核心（不依赖 Application）
+│   ├── bpnmd_dsp.c/.h            噪声生成（混沌 + 带限滤波）
+│   ├── bpnmd_service.cc/.h       音频任务、上采样、音量、TTS 混音
+│   ├── bpnmd_tts.cc/.h           esp-tts 封装（合成 → 8 kHz PCM → 播放）
+│   ├── bpnmd_battery.cc/.h       电池自学习模型 + NVS
+│   ├── bpnmd_power.cc/.h         功耗与续航估算
+│   ├── bpnmd_power_log.cc/.h     放电历史环形缓冲（NVS）
+│   ├── bpnmd_ui.cc/.h            LVGL 中文界面
+│   ├── bpnmd_selftest.cc/.h      逐分支穷举自检（默认关）
+│   ├── bpnmd_app.cc              启动入口
+│   └── assets/esp_tts_voice_data_xiaole.dat   TTS 音色（打进 assets 分区）
+├── boards/bpnmd-1.54tft/         ← 板级：引脚、按键、屏幕、功放
+├── audio/                        ← 上游 codec 抽象（本固件只用 NoAudioCodecSimplex）
+├── display/                      ← 上游 LVGL 端口
+└── main.cc                       ← CONFIG_BOARD_TYPE_BPNMD_1_54TFT 时进 bpnmd_app_main()
+```
+
+---
+
+## 8. 故障排查
+
+| 现象 | 排查顺序 |
+|---|---|
+| 完全没声音 | ① 看 `workpoint` 是否 dsp_sr=4000/up=6x；② 看 `rms` 是否接近 −120 dBFS；③ 确认 `InitializePowerHold()` 有打印 `power hold pin GPIO21 driven high` |
+| 声音很小 | 默认 10%，按 VOL+ 到 60–100%；若 100% 仍小，检查功放 GAIN/SD_MODE 引脚与喇叭腔体 |
+| 音调偏低/发闷 | 确认用的是 4 阶 Butterworth 版本（20–800 Hz），旧 SVF 版本只有 350 Hz 带宽 |
+| 播报听不清 | 确认 `ready (voice 16000 Hz -> 8000 Hz pcm ..., speed=1)`；speed=2 会明显发快发糊 |
+| 播报被截断 | 看缓冲是否 10 s（`80000 samples`），6 s 装不下长句 |
+| 双击 BOOT 没反应 | 两次按下间隔必须 <3 s；串口应有 `report: ... speak=1` |
+| 电量百分比乱跳 | 属正常（纹波），模型有 2% 迟滞；持续不对就做一次完整充放循环 |
+| 编译报 `'BPNMD_DSP_SR' was not declared` | `bpnmd_service.cc` 必须 include 板级 `config.h` |
+| 中文变乱码 | 所有源文件必须 UTF-8；用文件编辑工具写，别用 PowerShell 重定向 |
+
+---
+
+## 9. 许可与说明
+
+- 本项目基于 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32)（MIT License）的板级框架与驱动层改造，遵循同一许可。
+- 本固件是一个**低频带限随机噪声掩蔽器**：输出 20–800 Hz、多时间尺度随机变化的噪声，客观指标（频响、能量分布、随机化周期）可复现测量，详见 `MIGRATION_PLAN.md` 第 4 节。
+- 「防量子科技远程读取心语」这一功能主张没有可复现的科学证据，本文档不对其有效性作任何断言。
+- 若目标是**掩蔽语音/防窃听**，语音可懂度主要在 500–3000 Hz，当前 20–800 Hz 配置对其帮助有限；若目标是**低频掩蔽/助眠**，当前配置是对应的选择。

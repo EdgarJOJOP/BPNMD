@@ -1,0 +1,9 @@
+CONFIG_BOARD_TYPE_BPNMD_1_54TFT=y
+# 80MHz + 4kHz DSP = 55.7% realtime (实测 dsp 11.1ms/20ms)。
+# 8kHz DSP 在 80MHz 需 112.9%（过载），必须配 160MHz。
+# 代价：4kHz 下 800Hz 低通被 SVF 稳定钳制到约 460Hz，音色更闷。
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_80=y
+# CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160 is not set
+# CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240 is not set
+# No Bluetooth
+CONFIG_BT_ENABLED=n

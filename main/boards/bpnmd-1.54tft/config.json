@@ -1,0 +1,10 @@
+{
+    "type": "bpnmd-1.54tft",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "bpnmd-1.54tft",
+            "sdkconfig_append": []
+        }
+    ]
+}
