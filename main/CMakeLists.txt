@@ -79,6 +79,7 @@ if(CONFIG_BOARD_TYPE_BPNMD_1_54TFT)
         "bpnmd/bpnmd_ui.cc"
         "bpnmd/bpnmd_app.cc"
         "bpnmd/bpnmd_power.cc"
+        "bpnmd/bpnmd_undervolt.cc"
         "bpnmd/bpnmd_power_log.cc"
         "bpnmd/bpnmd_battery.cc"
         "bpnmd/bpnmd_selftest.cc"

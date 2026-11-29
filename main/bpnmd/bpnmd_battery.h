@@ -35,6 +35,13 @@ public:
     /* 喂一个采样，返回校准后的电量百分比 0..100。 */
     int Update(int mv, bool charging);
 
+    /* 电压 -> 曲线百分比（纯查表，不含迟滞/满充锁）。
+     * 续航自校准要用它算 ΔSOC，必须拿到"原始曲线值"而不是显示值。
+     * F 版保留小数：平台段相邻两点的 SOC 差只有零点几个百分点，
+     * 取整后再做差全是 0/1 的量化噪声，会把标定系数算偏一倍。 */
+    float PercentForVoltageF(int mv) const { return CurvePercentF(mv); }
+    int PercentForVoltage(int mv) const { return CurvePercent(mv); }
+
     int percent() const { return percent_; }
     int full_mv() const { return full_mv_; }
     int empty_mv() const { return empty_mv_; }
@@ -48,6 +55,7 @@ public:
 private:
     BpnmdBatteryModel() = default;
 
+    float CurvePercentF(int mv) const;
     int CurvePercent(int mv) const;
     void Save();
     void Load();
@@ -64,6 +72,9 @@ private:
 
     /* 满充锁 */
     bool full_lock_ = false;
+
+    /* 迟滞保持计时（ms）：超过 5 分钟必须放行，防止平台段长期卡格 */
+    int hold_ms_ = 0;
 
     /* 静置判定：记录上一次采样用于算电压变化率 */
     int last_mv_ = 0;

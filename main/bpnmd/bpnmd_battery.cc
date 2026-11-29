@@ -127,20 +127,24 @@ void BpnmdBatteryModel::Save() {
     }
 }
 
-int BpnmdBatteryModel::CurvePercent(int mv) const {
-    if (mv <= empty_mv_) return 0;
-    if (mv >= full_mv_) return 100;
+float BpnmdBatteryModel::CurvePercentF(int mv) const {
+    if (mv <= empty_mv_) return 0.0f;
+    if (mv >= full_mv_) return 100.0f;
     const int span_mv = full_mv_ - empty_mv_;
-    if (span_mv <= 0) return 0;
+    if (span_mv <= 0) return 0.0f;
     const float x = (float)(mv - empty_mv_) / (float)span_mv;
     for (int i = 1; i < kPoints; ++i) {
         if (x <= kX[i]) {
             const float dx = kX[i] - kX[i - 1];
             const float t = dx > 1e-6f ? (x - kX[i - 1]) / dx : 0.0f;
-            return (int)(kSoc[i - 1] + (kSoc[i] - kSoc[i - 1]) * t + 0.5f);
+            return kSoc[i - 1] + (kSoc[i] - kSoc[i - 1]) * t;
         }
     }
-    return 100;
+    return 100.0f;
+}
+
+int BpnmdBatteryModel::CurvePercent(int mv) const {
+    return (int)(CurvePercentF(mv) + 0.5f);
 }
 
 int BpnmdBatteryModel::Update(int mv, bool charging) {
@@ -215,19 +219,28 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
         pct = (pct * 9 + percent_) / 10;
     }
 
-    /* ---- 4. 满充锁（补电时不掉格） ---- */
+    /* ---- 4. 满充锁（补电时不掉格） ----
+     * 只在"正在充电"时锁 100%，一拔充电器立即解除。
+     * 旧实现要求电压跌到 full-60 mV 才解锁：拔电后负载压降只有几十 mV，
+     * 100% 会被钉住好几分钟，同一个电量在"刚拔电"和"一分钟后再看"
+     * 会给出差很多的续航。 */
     if (charging && mv >= full_mv_ - 20) {
         full_lock_ = true;
-    } else if (full_lock_ && mv < full_mv_ - 60) {
+    } else if (!charging || mv < full_mv_ - 60) {
         full_lock_ = false;
     }
     if (full_lock_) {
         pct = 100;
     }
 
-    /* ---- 5. 迟滞：小幅抖动且未静置时保持原值，防 1-2 格来回跳 ---- */
-    if (percent_ >= 0 && AbsDiff(pct, percent_) <= 2 && stable_ms_ < 120000) {
+    /* ---- 5. 迟滞：小幅抖动保持原值，但最多保持 5 分钟 ----
+     * 旧实现只看 stable_ms_ < 120 s：平台段电压每 10 s 只动 1-2 mV，
+     * 迟滞一旦命中就一直命中，显示电量能在同一格卡十几分钟再突然跳 3 格。 */
+    if (percent_ >= 0 && AbsDiff(pct, percent_) <= 2 && hold_ms_ < 300000) {
+        hold_ms_ += (int)dt_ms;
         pct = percent_;
+    } else {
+        hold_ms_ = 0;
     }
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;

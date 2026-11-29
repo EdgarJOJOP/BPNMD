@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <freertos/FreeRTOS.h>
+
 /**
  * BpnmdTts — 中文语音播报（esp-tts 合成，先合成后播放）。
  *
@@ -89,6 +91,13 @@ private:
 
     char pending_[kTextMax] = {};
     std::atomic<bool> request_{false};
+    /* 忙时被拒的最新文本：空闲后补播。旧实现直接丢弃，
+     * 用户连按时会听到更早那次播报，和屏幕上的新数字对不上。 */
+    char retry_[kTextMax] = {};
+    std::atomic<bool> retry_pending_{false};
+    /* pending_/retry_ 跨任务读写（button 任务写、tts 任务读），
+     * strncpy 不是原子的，不加锁可能念出半截文本或乱码。 */
+    portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
     std::atomic<bool> speaking_{false};
     std::atomic<bool> running_{false};
 

@@ -132,69 +132,82 @@ private:
     static constexpr int64_t kDoubleWindowUs = 3LL * 1000 * 1000;
     /* 同一段播报的最小间隔：防止快速双击被 iot_button 拆成两次 OnClick 而播两遍 */
     static constexpr int64_t kSpeakGuardUs = 1500LL * 1000;
+    /* 报告快照复用窗口：要盖住 TTS 合成（约 3 s）与用户听到声音后的反应时间。
+     * 第二次（播报）必须复用第一次（显示）那份数据，否则两次采样之间
+     * ADC / 迟滞 / 满充锁的变化会让屏幕和语音报出不同数字。
+     * 3 s 太短：TTS 合成就要 3 s，稍慢一点的第二下就会跨出窗口。 */
+    static constexpr int64_t kReportReuseUs = 10LL * 1000 * 1000;
     static inline int64_t s_last_press_us = 0;
     static inline int64_t s_last_speak_us = 0;
     static inline bool s_double_pending = false;
+    static inline BpnmdReport s_last_report{};
+    static inline int64_t s_last_report_us = 0;
 
     /* speak=false：只亮屏 + 显示电量/续航（单击 BOOT）
-     * speak=true ：显示 + 语音播报（3 秒内连按两次 BOOT） */
+     * speak=true ：显示 + 语音播报（3 秒内连按两次 BOOT）
+     *
+     * 屏幕与语音必须来自同一份 BpnmdReport 快照：
+     *   - 不重新采样、不各算一遍 minutes；
+     *   - 文本由 BpnmdPower::FormatScreen / FormatSpeech 生成，
+     *     两者的时长字段来自同一个 FormatDuration。
+     * 这样"三秒内按两次"看到的数字和听到的数字在结构上就不可能不同。 */
     void ReportToUser(bool speak) {
-        /* 强制刷新一次 ADC：否则拿到的是最多 10 秒前的旧值 */
-        power_manager_->RefreshNow();
+        const int64_t now = esp_timer_get_time();
+        const bool reuse = (s_last_report_us != 0) &&
+                           ((now - s_last_report_us) <= kReportReuseUs);
 
-        const int mv = power_manager_->GetBatteryVoltageMv();
-        const int pct = power_manager_->GetBatteryPercentVoltage();
-        const bool charging = power_manager_->IsCharging();
-        const bool full = power_manager_->IsFull();
+        if (!reuse) {
+            /* 强制刷新一次 ADC：否则拿到的是最多 10 秒前的旧值 */
+            power_manager_->RefreshNow();
 
-        auto& svc = BpnmdService::GetInstance();
+            const int mv = power_manager_->GetBatteryVoltageMv();
+            const int pct = power_manager_->GetBatteryPercentVoltage();
+            const bool charging = power_manager_->IsCharging();
+            const bool full = power_manager_->IsFull();
+            const int vol = BpnmdService::GetInstance().volume_percent();
+
+            /* 估算必须按"稳态负载"算，不能按"按键瞬间屏亮"算。
+             * 本固件屏只在按键后亮 3 秒，占整段续航的万分之一；
+             * 把 30 mA 背光摊到全程，会把屏灭下的 18 小时说成 9 小时。
+             * 这里固定用屏灭档，与 NVS 历史/速率表学习的档位保持一致
+             * （用户实际使用就是熄屏/无屏状态，屏只是查数时闪 3 秒）。 */
+            s_last_report = BpnmdPower::BuildReport(mv, pct, vol, charging, full,
+                                                    /*screen_on=*/false);
+            s_last_report_us = now;
+
+            ESP_LOGI(TAG,
+                     "report: bat=%d%% vbat=%dmV raw_adc=%d chg=%d chg_pin=%d full=%d "
+                     "vol=%d%% i=%dmA remain=%dmin scale=%.2f speak=%d",
+                     s_last_report.battery_percent, s_last_report.battery_mv,
+                     power_manager_->GetRawAdc(), (int)s_last_report.charging,
+                     power_manager_->GetChargingPinLevel(), (int)s_last_report.full,
+                     s_last_report.volume_percent, s_last_report.current_ma,
+                     s_last_report.minutes_left, BpnmdPower::scale(), (int)speak);
+        } else {
+            ESP_LOGI(TAG, "report: reuse snapshot %lld ms old (speak=%d)",
+                     (long long)((now - s_last_report_us) / 1000), (int)speak);
+        }
+
+        const BpnmdReport& r = s_last_report;
         auto& ui = BpnmdUi::GetInstance();
-        const int vol = svc.volume_percent();
 
-        /* 充电中不估算"还能用多久"（插着电算这个没有意义） */
-        const int minutes = charging ? -1
-                                     : BpnmdPower::EstimateMinutesLeft(mv, pct, vol, true);
-        const int current_ma = BpnmdPower::EstimateCurrentMa(vol, true);
+        char screen_text[64];
+        BpnmdPower::FormatScreen(r, screen_text, sizeof(screen_text));
 
-        ESP_LOGI(TAG,
-                 "report: bat=%d%% vbat=%dmV raw_adc=%d chg=%d chg_pin=%d full=%d "
-                 "vol=%d%% i=%dmA remain=%dmin speak=%d",
-                 pct, mv, power_manager_->GetRawAdc(), (int)charging,
-                 power_manager_->GetChargingPinLevel(), (int)full, vol,
-                 current_ma, minutes, (int)speak);
-
-        ui.SetBattery(pct, charging);
-        ui.SetVolume(vol);
-        ui.ShowReport(pct, charging, vol, minutes < 0 ? 0 : minutes);
+        ui.SetBattery(r.battery_percent, r.charging);
+        ui.SetVolume(r.volume_percent);
+        ui.SetReportText(screen_text);
 
         if (!speak) {
             return;      /* 单击只显示，不播报 */
         }
 
-        /* 播报只念电量与续航；播报期间噪声由 BpnmdService 交叉淡化静音。
-         * 边界：满电追加"已充满"，充电中追加"正在充电"，电量 <10% 追加"请充电"。
-         * 文本刻意短：80 MHz 下 esp-tts 合成速度约为实时的 0.9 倍，
-         * "电量N，可用X小时Y分" 约 3 s 音频、合成约 3.3 s。 */
-        char tail[32] = "";
-        if (full) {
-            snprintf(tail, sizeof(tail), "，已充满");
-        } else if (charging) {
-            snprintf(tail, sizeof(tail), "，正在充电");
-        } else if (pct < 10) {
-            snprintf(tail, sizeof(tail), "，请充电");
-        }
-
         char speech[160];
-        if (minutes < 0) {
-            snprintf(speech, sizeof(speech), "电量%d%s", pct, tail);
-        } else if (minutes >= 60) {
-            snprintf(speech, sizeof(speech), "电量%d，可用%d小时%d分%s",
-                     pct, minutes / 60, minutes % 60, tail);
-        } else {
-            snprintf(speech, sizeof(speech), "电量%d，可用%d分%s", pct, minutes, tail);
-        }
+        BpnmdPower::FormatSpeech(r, speech, sizeof(speech));
+        /* 两段文本一起打日志：串口就能直接核对屏幕与播报的数字是否一致 */
+        ESP_LOGI(TAG, "render: screen=\"%s\" speech=\"%s\"", screen_text, speech);
         if (!BpnmdTts::GetInstance().Speak(speech)) {
-            ESP_LOGW(TAG, "tts busy or unavailable, prompt dropped");
+            ESP_LOGW(TAG, "tts busy, latest prompt queued");
         }
     }
 

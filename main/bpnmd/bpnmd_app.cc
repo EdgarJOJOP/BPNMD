@@ -6,6 +6,7 @@
 #include "bpnmd/bpnmd_power_log.h"
 #include "bpnmd/bpnmd_service.h"
 #include "bpnmd/bpnmd_tts.h"
+#include "bpnmd/bpnmd_undervolt.h"
 #include "bpnmd/bpnmd_ui.h"
 
 #include "audio_codec.h"
@@ -44,20 +45,29 @@ static void bpnmd_power_report() {
         return;
     }
     const int mv = BpnmdPower::last_voltage_mv();
-    const int minutes = charging
-                            ? -1
-                            : BpnmdPower::EstimateMinutesLeft(mv, level, svc.volume_percent(),
-                                                              ui.screen_on());
+    /* 与按键报告走同一个 BuildReport，且同样按"稳态屏灭"估算：
+     * 屏只在按键后亮 3 秒，5 分钟粒度的放电记录必须看屏灭档，
+     * 否则学习样本会被"恰好亮着屏"的样本污染。 */
+    const BpnmdReport rep = BpnmdPower::BuildReport(
+        mv, level, svc.volume_percent(), charging, charging && mv >= 4180,
+        /*screen_on=*/false);
     ESP_LOGI(TAG, "pwr bat=%d%% %dmV chg=%d dis=%d vol=%d%% screen=%d est=%dmin "
-                  "model=%d/%dmV L%d%d",
-             level, mv, (int)charging, (int)discharging, svc.volume_percent(),
-             (int)ui.screen_on(), minutes,
+                  "i=%dmA scale=%.2f model=%d/%dmV L%d%d",
+             rep.battery_percent, rep.battery_mv, (int)rep.charging, (int)discharging,
+             rep.volume_percent, (int)ui.screen_on(), rep.minutes_left,
+             rep.current_ma, BpnmdPower::scale(),
              BpnmdBatteryModel::GetInstance().full_mv(),
              BpnmdBatteryModel::GetInstance().empty_mv(),
              (int)BpnmdBatteryModel::GetInstance().learned_full(),
              (int)BpnmdBatteryModel::GetInstance().learned_empty());
-    BpnmdPowerLog::GetInstance().Add(mv, level, charging,
-                                     (uint32_t)(esp_timer_get_time() / 1000000));
+    BpnmdPowerLog::GetInstance().Add(rep.battery_mv, rep.battery_percent, rep.charging,
+                                     (uint32_t)(esp_timer_get_time() / 1000000),
+                                     /*screen_on=*/false, rep.volume_percent);
+    /* 同步喂给速率表学习器：同一批样本既留历史，也用来标定"电压桶下降速率" */
+    BpnmdPower::Observe(rep.battery_mv, rep.charging, /*screen_on=*/false,
+                        rep.volume_percent, (uint32_t)(esp_timer_get_time() / 1000000));
+    /* 低电量时欠压余量变小，降压必须让路：低于 3.55 V 回到官方基线电压 */
+    BpnmdUndervolt::SetLowBatteryGuard(rep.battery_mv > 0 && rep.battery_mv < 3550);
 }
 
 /* 周期性把 DSP 电平刷到 LVGL 振幅条（只在亮屏时刷，省电） */
@@ -67,6 +77,8 @@ static void bpnmd_ui_tick(void*) {
     if (ui.screen_on()) {
         ui.SetLevel(BpnmdService::GetInstance().level());
     }
+    /* 数字 LDO 降压试验推进（100 ms 一次，默认全程只试一档） */
+    BpnmdUndervolt::Tick();
     if (++tick >= 3000) {   /* 3000 * 100 ms = 300 s（5 分钟） */
         tick = 0;
         bpnmd_power_report();
@@ -103,6 +115,25 @@ extern "C" void bpnmd_app_main() {
     /* 自学习电量模型：无条件载入 NVS 里学到的端点（与自检开关无关）。
      * 换电池/换设备后不需要改代码，完整充放一次就会重标定。 */
     BpnmdBatteryModel::GetInstance().Init();
+
+    /* 续航估算自校准：从上电前留下的放电历史里学一次"模型电流 -> 实测电流"
+     * 的折算系数，再写回 NVS。必须在 BpnmdPowerLog::Begin()（上面已调用）
+     * 与电池模型 Init() 之后，因为要读历史、并按 OCV 曲线换算 ΔSOC。 */
+    BpnmdPower::Init();
+
+    /* 数字 LDO 降压探索：读 NVS 偏移、处理上次试验的回滚、应用当前档位。
+     * 必须在 NVS 初始化之后（BpnmdPowerLog::Begin 已做）。 */
+    BpnmdUndervolt::Init();
+
+    /* E 组自检：屏幕/语音同源穷举 + 边界文案 + 上限保护。
+     * 纯计算（约 2 ms），每次启动都跑，作为"按键前算法已通过"的现场证据。 */
+    {
+        const int power_fails = bpnmd_power_selftest_run();
+        if (power_fails != 0) {
+            ESP_LOGE(TAG, "power report selftest FAILED (%d), report may be wrong",
+                     power_fails);
+        }
+    }
 
 #if BPNMD_RUN_SELFTEST
     const int selftest_failures = bpnmd_selftest_run();
@@ -231,7 +262,10 @@ extern "C" void bpnmd_app_main() {
     /* 上电也记一条（uptime=0），这样第一次开机就能验证 NVS 写入是否正常，
      * 之后每 5 分钟一条；32 条环形约覆盖 2.5 小时。
      * 历史本身已在 Begin() 里 Dump 过，这里只写不重复打印。 */
-    BpnmdPowerLog::GetInstance().Add(BpnmdPower::last_voltage_mv(), level, charging, 0);
+    BpnmdPowerLog::GetInstance().Add(BpnmdPower::last_voltage_mv(), level, charging, 0,
+                                     /*screen_on=*/false, svc.volume_percent());
+    BpnmdPower::Observe(BpnmdPower::last_voltage_mv(), charging, /*screen_on=*/false,
+                        svc.volume_percent(), 0);
 
     ESP_LOGI(TAG, "running - BOOT click: screen+report, BOOT double-click(3s): voice, "
                   "long BOOT: shutdown, VOL+/-: volume 5%");

@@ -118,11 +118,21 @@ bool BpnmdTts::Speak(const char* utf8) {
         return false;
     }
     if (speaking_.load() || request_.load() || playing_.load()) {
-        ESP_LOGW(TAG, "busy, request dropped");
+        /* 忙时不丢弃，只把"最新一条"记下来，等当前这段播完再补播。
+         * 旧实现直接 drop：三秒内连按两次触发播报时，如果上一段还在
+         * 合成/播放，这一次会被丢掉，用户听到的是更早的数字。 */
+        taskENTER_CRITICAL(&mux_);
+        strncpy(retry_, utf8, kTextMax - 1);
+        retry_[kTextMax - 1] = '\0';
+        taskEXIT_CRITICAL(&mux_);
+        retry_pending_.store(true);
+        ESP_LOGW(TAG, "busy, queued latest prompt (will speak when idle)");
         return false;
     }
+    taskENTER_CRITICAL(&mux_);
     strncpy(pending_, utf8, kTextMax - 1);
     pending_[kTextMax - 1] = '\0';
+    taskEXIT_CRITICAL(&mux_);
     request_.store(true);
     return true;
 }
@@ -134,8 +144,19 @@ void BpnmdTts::TaskEntry(void* arg) {
 void BpnmdTts::TaskLoop() {
     while (running_.load()) {
         if (!request_.load()) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-            continue;
+            /* 忙时被拒的播报：空闲后补播"最新那一条"。
+             * 只在 playing_/speaking_ 都为假时接管，避免打断正在播的。 */
+            if (retry_pending_.load() && !playing_.load() && !speaking_.load()) {
+                retry_pending_.store(false);
+                taskENTER_CRITICAL(&mux_);
+                strncpy(pending_, retry_, kTextMax - 1);
+                pending_[kTextMax - 1] = '\0';
+                taskEXIT_CRITICAL(&mux_);
+                request_.store(true);
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
         }
 
         request_.store(false);
@@ -147,8 +168,10 @@ void BpnmdTts::TaskLoop() {
         vTaskDelay(pdMS_TO_TICKS(40));
 
         char text[kTextMax];
+        taskENTER_CRITICAL(&mux_);
         strncpy(text, pending_, sizeof(text) - 1);
         text[sizeof(text) - 1] = '\0';
+        taskEXIT_CRITICAL(&mux_);
 
         const int64_t t0 = esp_timer_get_time();
         if (esp_tts_parse_chinese(tts_handle_, text) != 1) {

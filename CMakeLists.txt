@@ -9,5 +9,6 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # "Trim" the build. Include the minimal set of components, main, and anything it depends on.
 idf_build_set_property(MINIMAL_BUILD ON)
 
-set(PROJECT_VER "2.6.0")
+# BPNMD 定制固件版本（与 GitHub Release tag 对齐）
+set(PROJECT_VER "1.0.1")
 project(xiaozhi)

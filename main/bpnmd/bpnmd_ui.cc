@@ -195,6 +195,13 @@ void BpnmdUi::SetLevel(float level_0_1) {
     lv_bar_set_value(level_bar_, v, LV_ANIM_OFF);
 }
 
+void BpnmdUi::SetReportText(const char* text) {
+    if (!has_display_) return;
+    DisplayLockGuard lock(display_);
+    SetLabelText(report_label_, text != nullptr ? text : "");
+    ScreenOn();
+}
+
 void BpnmdUi::ShowReport(int battery_percent, bool charging, int volume_percent,
                          int minutes_left) {
     if (!has_display_) return;

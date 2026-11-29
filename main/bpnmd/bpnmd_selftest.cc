@@ -7,6 +7,8 @@
 #include <esp_log.h>
 
 #include "bpnmd_dsp.h"
+#include "bpnmd_power.h"
+#include "bpnmd_undervolt.h"
 #include "bpnmd_service.h"
 
 #define TAG "BpnmdSelftest"
@@ -244,4 +246,285 @@ extern "C" int bpnmd_selftest_run(void) {
 
     ESP_LOGI(TAG, "=== BPNMD selftest done: %d checks, %d failed ===", g_checks, g_failed);
     return g_failed;
+}
+
+/* ---- E. 电量报告：屏幕 / 语音同源穷举（每次启动都跑，约 2 ms） ---- */
+extern "C" int bpnmd_power_selftest_run(void) {
+    int checks = 0;
+    int fails = 0;
+
+    auto check = [&](const char* name, bool ok, const char* detail) {
+        ++checks;
+        if (!ok) {
+            ++fails;
+            ESP_LOGE(TAG, "[E] %-30s FAIL  %s", name, detail);
+        } else {
+            ESP_LOGI(TAG, "[E] %-30s PASS  %s", name, detail);
+        }
+    };
+
+    const float saved_scale = BpnmdPower::scale();
+
+    /* E1: 续航随电量单调不减 */
+    bool mono = true;
+    int prev = -1;
+    static char d1[96] = {0};
+    for (int pct = 0; pct <= 100; ++pct) {
+        const int m = BpnmdPower::EstimateMinutesLeft(4000, pct, 10, false);
+        if (m < prev) {
+            mono = false;
+            snprintf(d1, sizeof(d1), "pct=%d m=%d prev=%d", pct, m, prev);
+            break;
+        }
+        prev = m;
+    }
+    check("E1 minutes monotonic", mono, mono ? "0..100% non-decreasing" : d1);
+
+    /* E2: 屏幕文本 / 语音文本的时长字段逐字一致（全组合穷举） */
+    int combos = 0;
+    int mism = 0;
+    static char first[384] = {0};
+    for (int pct = 0; pct <= 100; ++pct) {
+        for (int vol = 0; vol <= 100; vol += 5) {
+            for (int chg = 0; chg <= 1; ++chg) {
+                const bool charging = chg != 0;
+                const bool full = charging && (pct >= 100);
+                ++combos;
+                const BpnmdReport r =
+                    BpnmdPower::BuildReport(4000, pct, vol, charging, full, true);
+                static char s[96];
+                static char p[160];
+                static char dur[40];
+                BpnmdPower::FormatScreen(r, s, sizeof(s));
+                BpnmdPower::FormatSpeech(r, p, sizeof(p));
+                bool ok = true;
+                if (r.charging) {
+                    /* 充电中两边都不该出现"小时/分钟"，且都要说明充电状态 */
+                    ok = (strstr(s, "小时") == nullptr) && (strstr(s, "分钟") == nullptr) &&
+                         (strstr(p, "小时") == nullptr) && (strstr(p, "分钟") == nullptr) &&
+                         (strstr(s, "充电") != nullptr || strstr(s, "充满") != nullptr) &&
+                         (strstr(p, "充电") != nullptr || strstr(p, "充满") != nullptr);
+                } else if (r.minutes_left <= 0) {
+                    ok = (strstr(s, "请充电") != nullptr) && (strstr(p, "请充电") != nullptr);
+                } else {
+                    BpnmdPower::FormatDuration(r.minutes_left, dur, sizeof(dur));
+                    ok = (strstr(s, dur) != nullptr) && (strstr(p, dur) != nullptr);
+                }
+                if (!ok) {
+                    ++mism;
+                    if (first[0] == 0) {
+                        snprintf(first, sizeof(first),
+                                 "pct=%d vol=%d chg=%d min=%d s=%s p=%s",
+                                 pct, vol, chg, r.minutes_left, s, p);
+                    }
+                }
+            }
+        }
+    }
+    static char d2[240];
+    snprintf(d2, sizeof(d2), "combos=%d mismatch=%d %.140s", combos, mism, first);
+    check("E2 screen==speech", mism == 0, d2);
+
+    /* E3: 24 小时上限 */
+    BpnmdPower::SetScale(BpnmdPower::kScaleMax);
+    const int capped = BpnmdPower::EstimateMinutesLeft(4200, 100, 0, false);
+    static char d3[96];
+    snprintf(d3, sizeof(d3), "max_scale@100%%=%dmin cap=%d", capped, BpnmdPower::kMaxMinutes);
+    check("E3 24h cap", capped <= BpnmdPower::kMaxMinutes, d3);
+
+    /* E4: 兜底模型与实测桶的优先级。
+     * 有桶时 DefaultRate 由实测等效电流决定，不该再被 scale 拉动；
+     * 完全没桶（首次上电）时 scale 必须生效。两种状态都要判对。 */
+    const int total_buckets =
+        BpnmdPower::learned_buckets(0) + BpnmdPower::learned_buckets(1);
+    BpnmdPower::SetScale(0.5f);
+    const int m_low = BpnmdPower::EstimateMinutesLeft(4300, 100, 10, true);
+    BpnmdPower::SetScale(6.0f);
+    const int m_hi = BpnmdPower::EstimateMinutesLeft(4300, 100, 10, true);
+    const bool scale_ok = (total_buckets > 0) ? (m_low == m_hi) : (m_hi > m_low);
+    char d4[128];
+    snprintf(d4, sizeof(d4), "buckets=%d scale .5/6 -> %d/%d min", total_buckets,
+             m_low, m_hi);
+    check("E4 scale priority", scale_ok, d4);
+
+    /* E5: 满电文案 + 充电中不估算 */
+    const BpnmdReport chg = BpnmdPower::BuildReport(4100, 100, 10, true, true, true);
+    static char s5[96];
+    static char p5[160];
+    BpnmdPower::FormatScreen(chg, s5, sizeof(s5));
+    BpnmdPower::FormatSpeech(chg, p5, sizeof(p5));
+    static char d5[384];
+    snprintf(d5, sizeof(d5), "screen=%s speech=%s", s5, p5);
+    check("E5 full wording",
+          strstr(s5, "已充满") != nullptr && strstr(p5, "已充满") != nullptr &&
+              chg.minutes_left < 0,
+          d5);
+
+    /* E6: 兜底速率在 3300..4300 mV 全段有限且为正；
+     * 低压段（3400）必须比平台段（4100）掉得快 —— 这是锂电 OCV 曲线的基本形状。 */
+    bool rates_ok = true;
+    static char d6[128];
+    for (int mv = 3300; mv <= 4300; mv += 20) {
+        const float r = BpnmdPower::DefaultRate(mv, 10, false);
+        if (!(r > 0.0f) || r > 200.0f) {
+            rates_ok = false;
+            snprintf(d6, sizeof(d6), "bad default rate at %dmV: %.3f", mv, (double)r);
+            break;
+        }
+    }
+    const float r_low = BpnmdPower::DefaultRate(3400, 10, false);
+    const float r_plateau = BpnmdPower::DefaultRate(4100, 10, false);
+    snprintf(d6, sizeof(d6), "3400=%.2f 4100=%.2f mV/min", (double)r_low,
+             (double)r_plateau);
+    check("E6 default rate sane", rates_ok && r_low > r_plateau, d6);
+
+    /* E7: 喂两轮样本（每轮 15 分钟掉 60 mV）后，该电压桶必须进入"已学"，
+     * 且预测比纯兜底更短（4 mV/min 比兜底快）。
+     * 用 4260..4200：真实放电几乎不会走到这里，保证桶原本是空的。
+     * 需要两轮是因为 kMinBucketSamples=2：单样本不足以让桶生效。
+     * 注意 Observe 是"攒满 3 条后才和第 1 条比"，所以第 4 条才真正落表。 */
+    const int before_buckets = BpnmdPower::learned_buckets(0);
+    const int before_min = BpnmdPower::EstimateMinutesLeft(4300, 100, 10, false);
+    BpnmdPower::Observe(4260, false, false, 10, 100000);
+    BpnmdPower::Observe(4240, false, false, 10, 100300);
+    BpnmdPower::Observe(4220, false, false, 10, 100600);
+    BpnmdPower::Observe(4200, false, false, 10, 100900);
+    BpnmdPower::Observe(4260, false, false, 10, 101200);
+    BpnmdPower::Observe(4240, false, false, 10, 101500);
+    BpnmdPower::Observe(4220, false, false, 10, 101800);
+    BpnmdPower::Observe(4200, false, false, 10, 102100);
+    const int after_buckets = BpnmdPower::learned_buckets(0);
+    const int after_min = BpnmdPower::EstimateMinutesLeft(4300, 100, 10, false);
+    static char d7[160];
+    snprintf(d7, sizeof(d7), "buckets %d->%d, min %d->%d", before_buckets,
+             after_buckets, before_min, after_min);
+    check("E7 learn a bucket", after_buckets > before_buckets && after_min < before_min, d7);
+
+    /* E11: 拔电后的两个学习窗必须被屏蔽。
+     * 去极化段速率是稳态的好几倍，学进去会把桶表带偏。
+     * 这里喂 4 条：第 2 条充电中、第 3 条拔电，第 4 条与第 1 条差 60 mV/900 s，
+     * 本可成一条有效样本 —— 必须被 settle 挡掉，桶数不能变。 */
+    const int b0 = BpnmdPower::learned_buckets(0);
+    BpnmdPower::Observe(4180, false, false, 10, 110000);
+    BpnmdPower::Observe(4160, true, false, 10, 110300);
+    BpnmdPower::Observe(4140, false, false, 10, 110600);
+    BpnmdPower::Observe(4120, false, false, 10, 110900);
+    const int b1 = BpnmdPower::learned_buckets(0);
+    static char d11[128];
+    snprintf(d11, sizeof(d11), "buckets %d -> %d after unplug window", b0, b1);
+    check("E11 settle after unplug", b1 == b0, d11);
+
+    /* E8: 数字 LDO 偏移边界。只读校验，绝不写寄存器 ——
+     * 写错档位会让整机当场不稳，自检不能干那种事。 */
+    const int uv_base = BpnmdUndervolt::base_dbias();
+    const int uv_off = BpnmdUndervolt::offset();
+    const int uv_applied = BpnmdUndervolt::applied_dbias();
+    static char d8[192];
+    snprintf(d8, sizeof(d8), "base=%d offset=%d applied=%d fail=%d conf=%d trials=%d",
+             uv_base, uv_off, uv_applied, BpnmdUndervolt::fail_offset(),
+             BpnmdUndervolt::confirmed(), BpnmdUndervolt::trial_count());
+    /* applied 允许两种合法状态：正常档位（base+offset，含硬下限钳制）、
+     * 低电量保护（临时回 base）。 */
+    const int uv_want = uv_base + uv_off;
+    const int uv_clamped = uv_want < BpnmdUndervolt::kDbiasFloor
+                               ? BpnmdUndervolt::kDbiasFloor
+                               : uv_want;
+    const bool applied_ok = (uv_applied == uv_clamped) || (uv_applied == uv_base);
+    check("E8 undervolt bounds",
+          uv_base >= BpnmdUndervolt::kDbiasFloor && uv_base <= 31 && uv_off <= 0 &&
+              uv_off >= -BpnmdUndervolt::kMaxDrop && applied_ok &&
+              uv_applied >= BpnmdUndervolt::kDbiasFloor && uv_applied <= 31,
+          d8);
+
+    /* E9: 自学习状态自洽。
+     *   - 有失败点时，best 必须严格高于它（回退一档），否则会反复撞墙；
+     *   - 失败点不能比允许的最低档还低；
+     *   - 确认次数不为负。 */
+    const int uv_fail = BpnmdUndervolt::fail_offset();
+    const bool fail_ok = (uv_fail == 0) ||
+                         (uv_fail < 0 && uv_off > uv_fail &&
+                          uv_fail >= -BpnmdUndervolt::kMaxDrop);
+    static char d9[128];
+    snprintf(d9, sizeof(d9), "fail=%d best=%d conf=%d", uv_fail, uv_off,
+             BpnmdUndervolt::confirmed());
+    check("E9 undervolt state", fail_ok && BpnmdUndervolt::confirmed() >= 0, d9);
+
+    /* E10: 崩溃回退状态机穷举 —— 这是"降到临界再退回一档"的核心逻辑。
+     * DecideOnBoot 是纯函数（不碰寄存器/NVS），这里把所有输入的组合都跑一遍：
+     *   有无 RTC 标记 × 标记状态(0/TRIAL/COMMITTED) × 是否异常复位
+     *   × best(0..-kMaxDrop) × fail(0..-kMaxDrop) × conf(0..3)
+     * 断言只靠不变量，不靠"我记得它应该返回什么"。 */
+    int uv_cases = 0;
+    int uv_bad = 0;
+    static char d10[192];
+    for (int present = 0; present <= 1; ++present) {
+        for (uint32_t st = 0; st <= 2; ++st) {
+            for (int crashed = 0; crashed <= 1; ++crashed) {
+                for (int best = -BpnmdUndervolt::kMaxDrop; best <= 0; ++best) {
+                    for (int fail = -BpnmdUndervolt::kMaxDrop; fail <= 0; ++fail) {
+                        for (int conf = 0; conf <= 3; ++conf) {
+                            /* rtc_offset 有两种可能：正好是当前 best，或比它低一档
+                             * （标记过期/档位已回退的情况） */
+                            for (int rd = 0; rd >= -1; --rd) {
+                                int rtc_off = best + rd;
+                                if (rtc_off > 0) {
+                                    rtc_off = 0;
+                                }
+                                ++uv_cases;
+                                BpnmdUndervolt::UvState in{best, fail, conf, false};
+                                const BpnmdUndervolt::UvState out =
+                                    BpnmdUndervolt::DecideOnBoot(
+                                        in, present != 0, rtc_off, st, crashed != 0);
+                                bool ok = out.best >= -BpnmdUndervolt::kMaxDrop &&
+                                          out.best <= 0 && out.conf >= 0;
+                                if (out.fail != 0) {
+                                    ok = ok && out.fail < 0 &&
+                                         out.fail >= -BpnmdUndervolt::kMaxDrop &&
+                                         out.best > out.fail;
+                                }
+                                if (!present) {
+                                    /* 没有标记：状态不动，更不能误判回退 */
+                                    ok = ok && !out.recovered && out.conf == conf;
+                                }
+                                if (present && st == 1) {
+                                    /* TRIAL 中复位：必须判失败并回退 */
+                                    ok = ok && out.recovered;
+                                }
+                                if (present && st == 2 && !crashed) {
+                                    /* 正常复位：必须确认，不回退 */
+                                    ok = ok && !out.recovered && out.conf >= conf;
+                                }
+                                if (present && st == 2 && crashed &&
+                                    rtc_off != best) {
+                                    /* 标记指向的不是当前档：不能拿它判当前档失败 */
+                                    ok = ok && !out.recovered;
+                                }
+                                if (!ok) {
+                                    ++uv_bad;
+                                    if (uv_bad == 1) {
+                                        snprintf(d10, sizeof(d10),
+                                                 "p=%d st=%u cr=%d best=%d fail=%d "
+                                                 "conf=%d rtc=%d -> best=%d fail=%d rec=%d",
+                                                 present, (unsigned)st, crashed, best,
+                                                 fail, conf, rtc_off, out.best, out.fail,
+                                                 (int)out.recovered);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (uv_bad == 0) {
+        snprintf(d10, sizeof(d10), "cases=%d", uv_cases);
+    }
+    check("E10 undervolt state machine", uv_bad == 0, d10);
+
+    BpnmdPower::SetScale(saved_scale);
+
+    ESP_LOGI(TAG, "=== power report selftest: %d checks, %d failed (scale=%.2f) ===",
+             checks, fails, BpnmdPower::scale());
+    return fails;
 }

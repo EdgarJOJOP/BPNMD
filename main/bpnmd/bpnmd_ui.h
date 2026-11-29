@@ -34,6 +34,10 @@ public:
     /* BOOT 短按：亮屏 + 显示报告 */
     void ShowReport(int battery_percent, bool charging, int volume_percent, int minutes_left);
 
+    /* 亮屏 + 直接显示一段已经渲染好的续航文本。
+     * 文本由 BpnmdPower::FormatScreen 生成，保证与语音播报同源同值。 */
+    void SetReportText(const char* text);
+
     /* 把 assets 分区里的 cbin 字体直接挂到本界面所有 label 上。
      *
      * 刻意不走 Display::SetTextFont()：那条路会进 LvglThemeManager 重新绑定主题样式，
