@@ -109,6 +109,25 @@ public:
 
     static void SetLastVoltageMv(int mv);
     static int last_voltage_mv();
+
+    /* 自检用：整张速率表 + 在线样本环的快照/恢复。
+     * 自检（E7/E11）会喂合成样本，不恢复的话这些假样本会混进真实学习结果、
+     * 并在下一次 SaveRateTable 时被写进 NVS —— 自检不能污染生产数据。 */
+    struct TableImage {
+        float rate[kLoadProfiles][kBucketCount];
+        uint16_t n[kLoadProfiles][kBucketCount];
+        int new_samples;
+        struct {
+            int32_t mv;
+            bool charging;
+            bool screen;
+            uint32_t up_s;
+        } obs[3];
+        int obs_count;
+        int settle_pairs;
+    };
+    static void Snapshot(TableImage* out);
+    static void Restore(const TableImage* in);
 };
 
 #endif  // BPNMD_POWER_H

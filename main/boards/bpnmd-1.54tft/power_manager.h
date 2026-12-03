@@ -2,10 +2,16 @@
 #include <vector>
 #include <functional>
 
+#include <esp_err.h>
+#include <esp_log.h>
 #include <esp_timer.h>
 #include <driver/gpio.h>
 #include "bpnmd/bpnmd_battery.h"
 #include <esp_adc/adc_oneshot.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 
 class PowerManager {
@@ -29,6 +35,9 @@ private:
     const int kLowBatteryLevel = 20;
 
     adc_oneshot_unit_handle_t adc_handle_;
+    /* 按键任务（RefreshNow）与 1 s 采样定时器会并发进 ADC：
+     * adc_values_ 是 std::vector，并发 push_back/erase 会踩坏堆。 */
+    SemaphoreHandle_t adc_mutex_ = nullptr;
 
     void CheckBatteryStatus() {
         // Get charging status
@@ -56,8 +65,30 @@ private:
     }
 
     void ReadBatteryAdcData() {
-        int adc_value;
-        ESP_ERROR_CHECK(adc_oneshot_read(adc_handle_, ADC_CHANNEL_6, &adc_value));
+        /* 按键任务（RefreshNow）和 1 s 采样定时器会并发进来：adc_values_ 是
+         * std::vector，并发 push_back/erase 会把堆踩坏，必须串行化。
+         * 用递归锁是因为失败日志里会再调 GetRawAdc()。 */
+        if (adc_mutex_ != nullptr && xSemaphoreTakeRecursive(adc_mutex_, portMAX_DELAY) != pdTRUE) {
+            return;
+        }
+        int adc_value = 0;
+        /* 旧实现用 ESP_ERROR_CHECK(adc_oneshot_read(...))：ADC 偶发错误
+         * （通道忙、校准未就绪、瞬时掉压）会直接 abort 重启整机 ——
+         * 一个采样失败不该把设备打重启。这里失败就保留上一次的滑动平均，
+         * 下个周期再试，串口限流打印。 */
+        const esp_err_t err = adc_oneshot_read(adc_handle_, ADC_CHANNEL_6, &adc_value);
+        if (err != ESP_OK) {
+            static int adc_err_count = 0;
+            ++adc_err_count;
+            if (adc_err_count <= 3 || (adc_err_count % 32) == 0) {
+                ESP_LOGW("PowerManager", "adc read failed (%s), keep last avg=%lu",
+                         esp_err_to_name(err), (unsigned long)GetRawAdc());
+            }
+            if (adc_mutex_ != nullptr) {
+                xSemaphoreGiveRecursive(adc_mutex_);
+            }
+            return;
+        }
         
         // 将 ADC 值添加到队列中
         adc_values_.push_back(adc_value);
@@ -107,10 +138,14 @@ private:
                      adc_value, (unsigned long)average_adc, now_mv,
                      (unsigned long)battery_level_, (int)is_charging_);
         }
+        if (adc_mutex_ != nullptr) {
+            xSemaphoreGiveRecursive(adc_mutex_);
+        }
     }
 
 public:
     PowerManager(gpio_num_t pin) : charging_pin_(pin) {
+        adc_mutex_ = xSemaphoreCreateRecursiveMutex();
         // 初始化充电引脚
         gpio_config_t io_conf = {};
         io_conf.intr_type = GPIO_INTR_DISABLE;
@@ -175,16 +210,24 @@ public:
         ReadBatteryAdcData();
     }
 
-    /* 最近一次滑动平均后的 ADC 原始值（0..4095），便于与电压换算核对。 */
+    /* 最近一次滑动平均后的 ADC 原始值（0..4095），便于与电压换算核对。
+     * 递归锁：ReadBatteryAdcData 的失败日志会调到这里。 */
     int GetRawAdc() {
-        if (adc_values_.empty()) {
+        if (adc_mutex_ != nullptr && xSemaphoreTakeRecursive(adc_mutex_, portMAX_DELAY) != pdTRUE) {
             return 0;
         }
-        uint32_t avg = 0;
-        for (auto v : adc_values_) {
-            avg += v;
+        int out = 0;
+        if (!adc_values_.empty()) {
+            uint32_t avg = 0;
+            for (auto v : adc_values_) {
+                avg += v;
+            }
+            out = (int)(avg / adc_values_.size());
         }
-        return (int)(avg / adc_values_.size());
+        if (adc_mutex_ != nullptr) {
+            xSemaphoreGiveRecursive(adc_mutex_);
+        }
+        return out;
     }
 
     bool IsDischarging() {
@@ -237,3 +280,4 @@ public:
         on_charging_status_changed_ = callback;
     }
 };
+

@@ -280,47 +280,77 @@ extern "C" int bpnmd_power_selftest_run(void) {
     }
     check("E1 minutes monotonic", mono, mono ? "0..100% non-decreasing" : d1);
 
-    /* E2: 屏幕文本 / 语音文本的时长字段逐字一致（全组合穷举） */
+    /* E2: 屏幕文本 / 语音文本的时长字段逐字一致。
+     *
+     * 全组合是 101 pct × 21 vol × 2 chg = 4242 组；实测 80 MHz 下这段要
+     * 7.6 s（COM3 启动日志：E1 完成于 I(598)，E2 完成于 I(8248)）。
+     * 它跑在电源锁存脚（GPIO21）拉高之前 —— 用户必须把 POWER 键一直按住
+     * 到 E2 结束，这就是"按住 POWER 9 秒多才开机、关机后按 3 秒起不来"的
+     * 直接原因，也是每次开机白白多耗约 7.6 s 的 80 MHz 功耗。
+     *
+     * 日常启动只跑"边界 + 抽样"网格（12 pct × 4 vol × 2 chg = 96 组，<0.2 s），
+     * 覆盖 pct<10 的"请充电"、满电、充电中、0/10/50/100 音量等关键分支；
+     * 要跑完整 4242 组时用 -DBPNMD_POWER_SELFTEST_FULL=1 构建。 */
+#ifndef BPNMD_POWER_SELFTEST_FULL
+#define BPNMD_POWER_SELFTEST_FULL 0
+#endif
+
     int combos = 0;
     int mism = 0;
     static char first[384] = {0};
+    static char s[96];
+    static char p[160];
+    static char dur[40];
+
+    auto check_combo = [&](int pct, int vol, bool charging) {
+        const bool full = charging && (pct >= 100);
+        ++combos;
+        const BpnmdReport r =
+            BpnmdPower::BuildReport(4000, pct, vol, charging, full, true);
+        BpnmdPower::FormatScreen(r, s, sizeof(s));
+        BpnmdPower::FormatSpeech(r, p, sizeof(p));
+        bool ok = true;
+        if (r.charging) {
+            /* 充电中两边都不该出现"小时/分钟"，且都要说明充电状态 */
+            ok = (strstr(s, "小时") == nullptr) && (strstr(s, "分钟") == nullptr) &&
+                 (strstr(p, "小时") == nullptr) && (strstr(p, "分钟") == nullptr) &&
+                 (strstr(s, "充电") != nullptr || strstr(s, "充满") != nullptr) &&
+                 (strstr(p, "充电") != nullptr || strstr(p, "充满") != nullptr);
+        } else if (r.minutes_left <= 0) {
+            ok = (strstr(s, "请充电") != nullptr) && (strstr(p, "请充电") != nullptr);
+        } else {
+            BpnmdPower::FormatDuration(r.minutes_left, dur, sizeof(dur));
+            ok = (strstr(s, dur) != nullptr) && (strstr(p, dur) != nullptr);
+        }
+        if (!ok) {
+            ++mism;
+            if (first[0] == 0) {
+                snprintf(first, sizeof(first),
+                         "pct=%d vol=%d chg=%d min=%d s=%s p=%s",
+                         pct, vol, (int)charging, r.minutes_left, s, p);
+            }
+        }
+    };
+
+#if BPNMD_POWER_SELFTEST_FULL
     for (int pct = 0; pct <= 100; ++pct) {
         for (int vol = 0; vol <= 100; vol += 5) {
             for (int chg = 0; chg <= 1; ++chg) {
-                const bool charging = chg != 0;
-                const bool full = charging && (pct >= 100);
-                ++combos;
-                const BpnmdReport r =
-                    BpnmdPower::BuildReport(4000, pct, vol, charging, full, true);
-                static char s[96];
-                static char p[160];
-                static char dur[40];
-                BpnmdPower::FormatScreen(r, s, sizeof(s));
-                BpnmdPower::FormatSpeech(r, p, sizeof(p));
-                bool ok = true;
-                if (r.charging) {
-                    /* 充电中两边都不该出现"小时/分钟"，且都要说明充电状态 */
-                    ok = (strstr(s, "小时") == nullptr) && (strstr(s, "分钟") == nullptr) &&
-                         (strstr(p, "小时") == nullptr) && (strstr(p, "分钟") == nullptr) &&
-                         (strstr(s, "充电") != nullptr || strstr(s, "充满") != nullptr) &&
-                         (strstr(p, "充电") != nullptr || strstr(p, "充满") != nullptr);
-                } else if (r.minutes_left <= 0) {
-                    ok = (strstr(s, "请充电") != nullptr) && (strstr(p, "请充电") != nullptr);
-                } else {
-                    BpnmdPower::FormatDuration(r.minutes_left, dur, sizeof(dur));
-                    ok = (strstr(s, dur) != nullptr) && (strstr(p, dur) != nullptr);
-                }
-                if (!ok) {
-                    ++mism;
-                    if (first[0] == 0) {
-                        snprintf(first, sizeof(first),
-                                 "pct=%d vol=%d chg=%d min=%d s=%s p=%s",
-                                 pct, vol, chg, r.minutes_left, s, p);
-                    }
-                }
+                check_combo(pct, vol, chg != 0);
             }
         }
     }
+#else
+    static const int kPctGrid[] = {0, 1, 2, 5, 9, 10, 11, 20, 50, 80, 99, 100};
+    static const int kVolGrid[] = {0, 10, 50, 100};
+    for (int pct : kPctGrid) {
+        for (int vol : kVolGrid) {
+            for (int chg = 0; chg <= 1; ++chg) {
+                check_combo(pct, vol, chg != 0);
+            }
+        }
+    }
+#endif
     static char d2[240];
     snprintf(d2, sizeof(d2), "combos=%d mismatch=%d %.140s", combos, mism, first);
     check("E2 screen==speech", mism == 0, d2);
@@ -378,27 +408,73 @@ extern "C" int bpnmd_power_selftest_run(void) {
              (double)r_plateau);
     check("E6 default rate sane", rates_ok && r_low > r_plateau, d6);
 
-    /* E7: 喂两轮样本（每轮 15 分钟掉 60 mV）后，该电压桶必须进入"已学"，
-     * 且预测比纯兜底更短（4 mV/min 比兜底快）。
-     * 用 4260..4200：真实放电几乎不会走到这里，保证桶原本是空的。
-     * 需要两轮是因为 kMinBucketSamples=2：单样本不足以让桶生效。
-     * 注意 Observe 是"攒满 3 条后才和第 1 条比"，所以第 4 条才真正落表。 */
+    /* 自检隔离：E7/E11 会往学习器里喂合成样本。先给整张速率表 + 在线样本环
+     * 拍快照，等这两项跑完再恢复 —— 否则每次开机都会往真实表里塞 2 条假样本，
+     * 凑满 8 条后还会被 SaveRateTable() 写进 NVS，自检就污染了生产数据。 */
+    static BpnmdPower::TableImage e_check_saved;
+    BpnmdPower::Snapshot(&e_check_saved);
+    const int iso_buckets = BpnmdPower::learned_buckets(0);
+
+    /* E7: 学习一个"空桶"——样本必须落表，速率必须等于喂进去的 4 mV/min。
+     *
+     * 旧实现把电压写死 4260..4200（(4260+4200)/2 = 4230 -> 桶 51），并假设
+     * 这个桶原本是空的、且 4 mV/min 一定比兜底快。实测在已学过 24 个桶的
+     * 设备上 FAIL（buckets 24->24, min 877->877）：
+     *   - 桶 51 早就有样本，再喂两轮只走 EMA，桶数自然不变；
+     *   - 4 mV/min 与本机兜底速率只差约 0.1 mV/min，分钟数四舍五入也可能不动。
+     * 这是"断言挑了一个已经被学过的桶"，不是学习逻辑坏了。
+     *
+     * 新判据不依赖设备已学状态：
+     *   1. 运行时找一个还没学的电压段（BucketRate()==0 表示样本 < 2 条）；
+     *   2. 在这个段内喂两轮"60 mV / 900 s"（= 4.0 mV/min，dv/dt 都在窗口内）；
+     *   3. 断言该段里至少有一个桶变成已学、且速率落在 4.0 mV/min 附近
+     *      （EMA 两条同样本，仍是 4.0）。
+     * 这样换设备、换电池、已学桶多寡都不会影响结论。 */
     const int before_buckets = BpnmdPower::learned_buckets(0);
-    const int before_min = BpnmdPower::EstimateMinutesLeft(4300, 100, 10, false);
-    BpnmdPower::Observe(4260, false, false, 10, 100000);
-    BpnmdPower::Observe(4240, false, false, 10, 100300);
-    BpnmdPower::Observe(4220, false, false, 10, 100600);
-    BpnmdPower::Observe(4200, false, false, 10, 100900);
-    BpnmdPower::Observe(4260, false, false, 10, 101200);
-    BpnmdPower::Observe(4240, false, false, 10, 101500);
-    BpnmdPower::Observe(4220, false, false, 10, 101800);
-    BpnmdPower::Observe(4200, false, false, 10, 102100);
-    const int after_buckets = BpnmdPower::learned_buckets(0);
-    const int after_min = BpnmdPower::EstimateMinutesLeft(4300, 100, 10, false);
-    static char d7[160];
-    snprintf(d7, sizeof(d7), "buckets %d->%d, min %d->%d", before_buckets,
-             after_buckets, before_min, after_min);
-    check("E7 learn a bucket", after_buckets > before_buckets && after_min < before_min, d7);
+    int e7_mv = -1;
+    for (int mv = 4300; mv >= 3420; mv -= 20) {
+        /* 60 mV 落差会跨 3 个 20 mV 桶，整段都空才用它 */
+        bool empty = true;
+        for (int m = mv; m >= mv - 60 && empty; m -= 10) {
+            if (BpnmdPower::BucketRate(m, false) > 0.0f) {
+                empty = false;
+            }
+        }
+        if (empty) {
+            e7_mv = mv;
+            break;
+        }
+    }
+    static char d7[192];
+    if (e7_mv < 0) {
+        /* 56 个桶全学完了：没有可学的空桶，不算失败 */
+        check("E7 learn a bucket", true, "all buckets already learned, nothing to learn");
+    } else {
+        BpnmdPower::Observe(e7_mv,      false, false, 10, 100000);
+        BpnmdPower::Observe(e7_mv - 20, false, false, 10, 100300);
+        BpnmdPower::Observe(e7_mv - 40, false, false, 10, 100600);
+        BpnmdPower::Observe(e7_mv - 60, false, false, 10, 100900);
+        BpnmdPower::Observe(e7_mv,      false, false, 10, 101200);
+        BpnmdPower::Observe(e7_mv - 20, false, false, 10, 101500);
+        BpnmdPower::Observe(e7_mv - 40, false, false, 10, 101800);
+        BpnmdPower::Observe(e7_mv - 60, false, false, 10, 102100);
+        const int after_buckets = BpnmdPower::learned_buckets(0);
+        float best_rate = 0.0f;
+        int best_mv = 0;
+        for (int m = e7_mv; m >= e7_mv - 60; m -= 10) {
+            const float r = BpnmdPower::BucketRate(m, false);
+            if (r > 0.0f && (best_rate == 0.0f || r > best_rate)) {
+                best_rate = r;
+                best_mv = m;
+            }
+        }
+        snprintf(d7, sizeof(d7), "@%d..%dmV buckets %d->%d, rate %.2f mV/min @%dmV",
+                 e7_mv, e7_mv - 60, before_buckets, after_buckets,
+                 (double)best_rate, best_mv);
+        check("E7 learn a bucket",
+              after_buckets > before_buckets && best_rate > 3.0f && best_rate < 5.0f,
+              d7);
+    }
 
     /* E11: 拔电后的两个学习窗必须被屏蔽。
      * 去极化段速率是稳态的好几倍，学进去会把桶表带偏。
@@ -413,6 +489,14 @@ extern "C" int bpnmd_power_selftest_run(void) {
     static char d11[128];
     snprintf(d11, sizeof(d11), "buckets %d -> %d after unplug window", b0, b1);
     check("E11 settle after unplug", b1 == b0, d11);
+
+    /* E12: 恢复快照后，学习表必须回到自检开始前的样子（自检零污染）。
+     * 这条同时兜住 E7/E11 的副作用：它们喂的样本不能留在真实表里。 */
+    BpnmdPower::Restore(&e_check_saved);
+    const int iso_after = BpnmdPower::learned_buckets(0);
+    static char d12[96];
+    snprintf(d12, sizeof(d12), "buckets %d -> %d after restore", iso_buckets, iso_after);
+    check("E12 selftest isolation", iso_after == iso_buckets, d12);
 
     /* E8: 数字 LDO 偏移边界。只读校验，绝不写寄存器 ——
      * 写错档位会让整机当场不稳，自检不能干那种事。 */

@@ -70,18 +70,27 @@ static void bpnmd_power_report() {
     BpnmdUndervolt::SetLowBatteryGuard(rep.battery_mv > 0 && rep.battery_mv < 3550);
 }
 
-/* 周期性把 DSP 电平刷到 LVGL 振幅条（只在亮屏时刷，省电） */
-static void bpnmd_ui_tick(void*) {
-    static int tick = 0;
-    auto& ui = BpnmdUi::GetInstance();
-    if (ui.screen_on()) {
-        ui.SetLevel(BpnmdService::GetInstance().level());
-    }
-    /* 数字 LDO 降压试验推进（100 ms 一次，默认全程只试一档） */
-    BpnmdUndervolt::Tick();
-    if (++tick >= 3000) {   /* 3000 * 100 ms = 300 s（5 分钟） */
-        tick = 0;
-        bpnmd_power_report();
+/* 100 ms 周期任务：振幅条 + 降压试验推进 + 5 分钟电源报告。
+ *
+ * 旧实现挂在 esp_timer 任务上（与 5 ms 按键扫描、1 s ADC 定时器共用同一个
+ * 3584 B 栈的任务）。这段要拿 LVGL 锁（DisplayLockGuard 最长等 30 s）并写
+ * 332 B 的 NVS blob（BpnmdPowerLog::Save），会把按键扫描整个拖住 ——
+ * 这是"按键反应慢/长按判定被拖长"的隐患，也是 esp_timer 栈紧张的主因。
+ * 挪到独立任务后，esp_timer 任务只剩极短的回调，互不阻塞。 */
+static void bpnmd_tick_task(void*) {
+    int tick = 0;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        auto& ui = BpnmdUi::GetInstance();
+        if (ui.screen_on()) {
+            ui.SetLevel(BpnmdService::GetInstance().level());
+        }
+        /* 数字 LDO 降压试验推进（100 ms 一次，默认全程只试一档） */
+        BpnmdUndervolt::Tick();
+        if (++tick >= 3000) {   /* 3000 * 100 ms = 300 s（5 分钟） */
+            tick = 0;
+            bpnmd_power_report();
+        }
     }
 }
 
@@ -241,15 +250,10 @@ extern "C" void bpnmd_app_main() {
     }
 #endif
 
-    /* 100ms 周期刷新振幅条（只亮屏时刷新） */
-    {
-        static esp_timer_handle_t ui_timer = nullptr;
-        esp_timer_create_args_t targs = {};
-        targs.callback = bpnmd_ui_tick;
-        targs.dispatch_method = ESP_TIMER_TASK;
-        targs.name = "bpnmd_ui";
-        esp_timer_create(&targs, &ui_timer);
-        esp_timer_start_periodic(ui_timer, 100000);  /* 100ms */
+    /* 100 ms 周期任务（振幅条 / 降压试验 / 5 分钟报告）：
+     * 不再用 esp_timer 回调 —— 见 bpnmd_tick_task() 的说明。 */
+    if (xTaskCreate(&bpnmd_tick_task, "bpnmd_tick", 4096, nullptr, 2, nullptr) != pdPASS) {
+        ESP_LOGE(TAG, "failed to create periodic task: report/level disabled");
     }
 
     /* 首次读取电量并刷新 UI（不实时刷新，仅初始化） */

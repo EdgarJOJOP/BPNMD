@@ -292,6 +292,44 @@ int BpnmdPower::last_voltage_mv() {
     return g_last_voltage_mv;
 }
 
+void BpnmdPower::Snapshot(TableImage* out) {
+    if (out == nullptr) {
+        return;
+    }
+    taskENTER_CRITICAL(&g_table_mux);
+    memcpy(out->rate, g_table.rate, sizeof(out->rate));
+    memcpy(out->n, g_table.n, sizeof(out->n));
+    out->new_samples = g_new_samples;
+    for (int i = 0; i < 3; ++i) {
+        out->obs[i].mv = g_obs[i].mv;
+        out->obs[i].charging = g_obs[i].charging;
+        out->obs[i].screen = g_obs[i].screen;
+        out->obs[i].up_s = g_obs[i].up_s;
+    }
+    out->obs_count = g_obs_count;
+    out->settle_pairs = g_settle_pairs;
+    taskEXIT_CRITICAL(&g_table_mux);
+}
+
+void BpnmdPower::Restore(const TableImage* in) {
+    if (in == nullptr) {
+        return;
+    }
+    taskENTER_CRITICAL(&g_table_mux);
+    memcpy(g_table.rate, in->rate, sizeof(g_table.rate));
+    memcpy(g_table.n, in->n, sizeof(g_table.n));
+    g_new_samples = in->new_samples;
+    for (int i = 0; i < 3; ++i) {
+        g_obs[i].mv = in->obs[i].mv;
+        g_obs[i].charging = in->obs[i].charging;
+        g_obs[i].screen = in->obs[i].screen;
+        g_obs[i].up_s = in->obs[i].up_s;
+    }
+    g_obs_count = in->obs_count;
+    g_settle_pairs = in->settle_pairs;
+    taskEXIT_CRITICAL(&g_table_mux);
+}
+
 int BpnmdPower::EstimateCurrentMa(int volume_percent, bool screen_on) {
     int total = ModelSystemMa(volume_percent);
     if (screen_on) {

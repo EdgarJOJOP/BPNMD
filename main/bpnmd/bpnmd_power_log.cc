@@ -2,6 +2,7 @@
 
 #include <cstring>
 
+#include <esp_err.h>
 #include <esp_log.h>
 #include <nvs.h>
 #include <nvs_flash.h>
@@ -168,11 +169,21 @@ void BpnmdPowerLog::Save() {
         b.recs[i].screen = recs_[i].screen;
         b.recs[i].vol = recs_[i].vol;
     }
-    nvs_set_blob(h, kNvsKey, &b, sizeof(b));
-    nvs_commit(h);
+    /* 旧实现忽略 nvs_set_blob / nvs_commit 的返回值：NVS 满、擦写失败、
+     * 掉电都会让放电历史静默丢失，而这块板拔电后串口就断，历史是唯一的
+     * 现场证据。这里必须把失败打到串口（限流，避免每 5 分钟刷屏）。 */
+    const esp_err_t set_err = nvs_set_blob(h, kNvsKey, &b, sizeof(b));
+    const esp_err_t cerr = (set_err == ESP_OK) ? nvs_commit(h) : set_err;
     nvs_close(h);
+    if (cerr != ESP_OK) {
+        static int fail_count = 0;
+        ++fail_count;
+        if (fail_count <= 3 || (fail_count % 8) == 0) {
+            ESP_LOGW(TAG, "history save failed (%s), %d record(s) not persisted",
+                     esp_err_to_name(cerr), count_);
+        }
+    }
 }
-
 void BpnmdPowerLog::Add(int mv, int pct, bool charging, uint32_t uptime_s,
                         bool screen_on, int volume_percent) {
     if (mv <= 0) {
