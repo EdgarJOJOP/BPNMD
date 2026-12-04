@@ -59,6 +59,50 @@ int g_scale_samples = 0;
 int g_new_samples = 0;
 bool g_table_loaded = false;
 
+/* 标称容量（mAh）：默认来自 Kconfig，可被 NVS（bpwr/cap）覆盖。
+ * 只用于"完全没有实测数据"的冷启动兜底与等效电流诊断，见 bpnmd_power.h。 */
+int g_capacity_mah = BpnmdPower::kCapacityDefaultMah;
+
+constexpr uint32_t kCapMagic = 0x42504334u;   /* 'BPC4' */
+
+struct CapBlob {
+    uint32_t magic;
+    int32_t mah;
+};
+
+bool LoadCapBlob() {
+    nvs_handle_t h;
+    if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    CapBlob b{};
+    size_t len = sizeof(b);
+    const esp_err_t err = nvs_get_blob(h, "cap", &b, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len != sizeof(b) || b.magic != kCapMagic) {
+        return false;
+    }
+    if (b.mah < BpnmdPower::kCapacityMinMah || b.mah > BpnmdPower::kCapacityMaxMah) {
+        return false;
+    }
+    g_capacity_mah = (int)b.mah;
+    return true;
+}
+
+void SaveCapBlob() {
+    nvs_handle_t h;
+    if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    CapBlob b{};
+    b.magic = kCapMagic;
+    b.mah = g_capacity_mah;
+    if (nvs_set_blob(h, "cap", &b, sizeof(b)) == ESP_OK) {
+        nvs_commit(h);
+    }
+    nvs_close(h);
+}
+
 /*
  * 速率表跨任务访问：按键播报在 button 任务里读（EstimateMinutesLeft），
  * 每 5 分钟的周期报告在 ui_timer 任务里写（Observe -> LearnPair）。
@@ -80,6 +124,17 @@ ObsSample g_obs[3] = {};
 int g_obs_count = 0;
 /* 刚拔电后跳过的样本数（15 分钟） */
 int g_settle_pairs = 0;
+
+/* 充电速率环：插电期间每次周期报告写一条（5 分钟），最多 8 条 = 40 分钟。
+ * 充电 ETA 就是 (满电端点 - 当前电压) / 这段实测 dV/dt —— 不依赖容量。 */
+struct ChgSample {
+    uint32_t up_s;
+    int mv;
+};
+constexpr int kChgRing = 8;
+ChgSample g_chg[kChgRing] = {};
+int g_chg_count = 0;
+int g_chg_head = 0;
 
 /* 学习窗口：10..20 分钟。低于 10 分钟的量化和瞬时负载噪声会主导。 */
 constexpr int32_t kLearnDtMinS = 600;
@@ -123,16 +178,24 @@ int BucketIndex(int mv) {
 /* OCV 曲线在 mv 处的局部斜率 dSOC/dV（%/mV）。
  * 端点内缩 8 mV：曲线在 full/empty 处是硬 clamp，直接用 ±4 mV 差分
  * 会把"越界那半边"算成常数，斜率凭空减半、速率凭空翻倍，
- * 表现就是"电压越高续航反而越短"的非单调。 */
+ * 表现就是"电压越高续航反而越短"的非单调。
+ *
+ * 端点合理性区间按化学体系区分：LCO/NCM 是 3.3/4.2 V，LiFePO4 是
+ * 2.9/3.65 V；用同一套 3.0–4.4 V 的钳位会把 LFP 的端点直接改坏。 */
 float LocalSlope(int mv) {
     auto& model = BpnmdBatteryModel::GetInstance();
+    const bool lfp = (model.chemistry() == BpnmdBatteryModel::kChemLiFePO4);
     int e = model.empty_mv();
     int f = model.full_mv();
-    if (e < 3000 || e > 3500) {
-        e = 3300;
+    const int e_lo = lfp ? 2600 : 3000;
+    const int e_hi = lfp ? 3200 : 3500;
+    const int f_lo = lfp ? 3400 : 3900;
+    const int f_hi = lfp ? 3800 : 4400;
+    if (e < e_lo || e > e_hi) {
+        e = lfp ? 2900 : 3300;
     }
-    if (f < 3900 || f > 4400) {
-        f = 4200;
+    if (f < f_lo || f > f_hi) {
+        f = lfp ? 3650 : 4200;
     }
     int base = mv;
     if (base < e + 8) {
@@ -151,6 +214,54 @@ float LocalSlope(int mv) {
         slope = 0.002f;   /* 防止除零；极端平台不会真到 0 */
     }
     return slope;
+}
+
+/* 最近的已学桶外推（调用方必须已持 g_table_mux）。
+ *
+ * 物理依据：rate = dV/dt = (I/C) · (dV/dSOC)。同电流下 rate ∝ dV/dSOC，
+ * 所以可用"最近已学桶的实测 rate × 两点 OCV 斜率比"外推。
+ * 换更大/更小容量的电池只改变 I/C 这个公共倍数，比例不变 ——
+ * 因此这条兜底路径与容量无关，容量常数只剩"完全没有数据时的冷启动"用。 */
+constexpr int kExtrapMaxBuckets = 10;   /* 200 mV 以内才外推 */
+
+float ExtrapolateNearestLocked(int idx, int load) {
+    const bool screen_on = (load == 1);
+    const float base_ma = (float)ModelSystemMa(10);
+    const float i_on = base_ma + (float)BpnmdPower::kBacklightMa;
+    const float ratio = screen_on ? (i_on / base_ma) : (base_ma / i_on);
+    const int mv_here = BpnmdPower::kBucketBaseMv + idx * BpnmdPower::kBucketMv +
+                        BpnmdPower::kBucketMv / 2;
+    const float slope_here = LocalSlope(mv_here);
+    const int other = 1 - load;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const int prof = (pass == 0) ? load : other;
+        const float prof_ratio = (pass == 0) ? 1.0f : ratio;
+        for (int d = 1; d <= kExtrapMaxBuckets; ++d) {
+            for (int sgn = -1; sgn <= 1; sgn += 2) {
+                const int j = idx + sgn * d;
+                if (j < 0 || j >= BpnmdPower::kBucketCount) {
+                    continue;
+                }
+                if (g_table.n[prof][j] < BpnmdPower::kMinBucketSamples ||
+                    g_table.rate[prof][j] <= 0.0f) {
+                    continue;
+                }
+                const int mv0 = BpnmdPower::kBucketBaseMv + j * BpnmdPower::kBucketMv +
+                                BpnmdPower::kBucketMv / 2;
+                const float slope0 = LocalSlope(mv0);
+                float r = g_table.rate[prof][j] * prof_ratio * (slope_here / slope0);
+                if (r < kRateMin) {
+                    r = kRateMin;
+                }
+                if (r > kRateMax) {
+                    r = kRateMax;
+                }
+                return r;
+            }
+        }
+    }
+    return 0.0f;
 }
 
 bool AddBucketRate(int mv, bool screen_on, float rate) {
@@ -350,7 +461,7 @@ float BpnmdPower::LearnedEquivMa(bool screen_on) {
         const int mv = kBucketBaseMv + i * kBucketMv + kBucketMv / 2;
         const float slope = LocalSlope(mv);
         /* rate[mV/min] * slope[%/mV] = %/min；%*容量 = mAh/min；*60 = mA */
-        const float i_ma = g_table.rate[load][i] * slope * (float)kCapacityMah * 60.0f / 100.0f;
+        const float i_ma = g_table.rate[load][i] * slope * (float)g_capacity_mah * 60.0f / 100.0f;
         if (i_ma > 1.0f && i_ma < 500.0f) {
             sum += i_ma;
             ++cnt;
@@ -385,7 +496,7 @@ float BpnmdPower::DefaultRate(int mv, int volume_percent, bool screen_on) {
                (screen_on ? (float)kBacklightMa : 0.0f);
     }
 
-    const float dsoc_per_min = i_eq / 60.0f / (float)kCapacityMah * 100.0f;
+    const float dsoc_per_min = i_eq / 60.0f / (float)g_capacity_mah * 100.0f;
     return dsoc_per_min / slope;
 }
 
@@ -397,7 +508,10 @@ float BpnmdPower::BucketRate(int mv, bool screen_on) {
     if (g_table.n[load][idx] >= kMinBucketSamples && g_table.rate[load][idx] > 0.0f) {
         r = g_table.rate[load][idx];
     } else {
-        /* 本档样本不足时，用另一档按电流比例折算（背光是已知的 30 mA） */
+        /* 本档样本不足时，先用同桶的另一档按电流比例折算（背光是已知的 30 mA）；
+         * 连同一桶都没有数据，再用"最近的已学桶 × OCV 斜率比"外推。
+         * 外推与容量无关，所以换 200 mAh / 2000 mAh 电池时，没走过的电压段
+         * 也不会再按固定 500 mAh 的比例系统性偏。 */
         const int other = 1 - load;
         if (g_table.n[other][idx] >= kMinBucketSamples &&
             g_table.rate[other][idx] > 0.0f) {
@@ -406,8 +520,20 @@ float BpnmdPower::BucketRate(int mv, bool screen_on) {
             const float i_on = base + (float)kBacklightMa;
             const float ratio = screen_on ? (i_on / i_off) : (i_off / i_on);
             r = g_table.rate[other][idx] * ratio;
+        } else {
+            r = ExtrapolateNearestLocked(idx, load);
         }
     }
+    taskEXIT_CRITICAL(&g_table_mux);
+    return r;
+}
+
+float BpnmdPower::NearestBucketRate(int mv, bool screen_on) {
+    const int idx = BucketIndex(mv);
+    const int load = screen_on ? 1 : 0;
+    float r = 0.0f;
+    taskENTER_CRITICAL(&g_table_mux);
+    r = ExtrapolateNearestLocked(idx, load);
     taskEXIT_CRITICAL(&g_table_mux);
     return r;
 }
@@ -423,7 +549,12 @@ int BpnmdPower::EstimateMinutesLeft(int battery_mv, int battery_percent,
 
     /* 空电电压取本机自学习模型的端点；异常值退回通用 3.3 V */
     int floor_mv = BpnmdBatteryModel::GetInstance().empty_mv();
-    if (floor_mv < 3000 || floor_mv > 3500) {
+    if (BpnmdBatteryModel::GetInstance().chemistry() ==
+        BpnmdBatteryModel::kChemLiFePO4) {
+        if (floor_mv < 2600 || floor_mv > 3200) {
+            floor_mv = 2900;
+        }
+    } else if (floor_mv < 3000 || floor_mv > 3500) {
         floor_mv = 3300;
     }
     if (battery_mv <= floor_mv) {
@@ -481,6 +612,7 @@ BpnmdReport BpnmdPower::BuildReport(int battery_mv, int battery_percent,
                          ? -1
                          : EstimateMinutesLeft(battery_mv, r.battery_percent,
                                                r.volume_percent, screen_on);
+    r.charge_minutes = (charging && !full) ? ChargeMinutesLeft(battery_mv) : -1;
     return r;
 }
 
@@ -504,7 +636,13 @@ void BpnmdPower::FormatScreen(const BpnmdReport& r, char* out, size_t n) {
         return;
     }
     if (r.charging) {
-        snprintf(out, n, "%s", r.full ? "已充满" : "正在充电");
+        if (r.full) {
+            snprintf(out, n, "已充满");
+        } else if (r.charge_minutes >= 0) {
+            snprintf(out, n, "正在充电 约%d分钟", r.charge_minutes);
+        } else {
+            snprintf(out, n, "正在充电");
+        }
         return;
     }
     if (r.minutes_left <= 0) {
@@ -521,8 +659,15 @@ void BpnmdPower::FormatSpeech(const BpnmdReport& r, char* out, size_t n) {
         return;
     }
     if (r.charging) {
-        snprintf(out, n, "电量%d，%s", r.battery_percent,
-                 r.full ? "已充满" : "正在充电");
+        if (r.full) {
+            snprintf(out, n, "电量%d，已充满", r.battery_percent);
+        } else if (r.charge_minutes >= 0) {
+            char cdur[40];
+            FormatDuration(r.charge_minutes, cdur, sizeof(cdur));
+            snprintf(out, n, "电量%d，正在充电，%s后充满", r.battery_percent, cdur);
+        } else {
+            snprintf(out, n, "电量%d，正在充电", r.battery_percent);
+        }
         return;
     }
     if (r.minutes_left <= 0) {
@@ -542,6 +687,19 @@ void BpnmdPower::Observe(int mv, bool charging, bool screen_on,
                          int volume_percent, uint32_t uptime_s) {
     if (mv <= 0) {
         return;
+    }
+
+    /* 充电采样：插电期间攒 5 分钟一条，用来算充电速率与 ETA；拔电即作废。 */
+    if (charging) {
+        g_chg[g_chg_head].up_s = uptime_s;
+        g_chg[g_chg_head].mv = mv;
+        g_chg_head = (g_chg_head + 1) % kChgRing;
+        if (g_chg_count < kChgRing) {
+            ++g_chg_count;
+        }
+    } else if (g_chg_count > 0) {
+        g_chg_count = 0;
+        g_chg_head = 0;
     }
 
     /*
@@ -640,6 +798,98 @@ float BpnmdPower::scale() {
     return g_scale;
 }
 
+int BpnmdPower::capacity_mah() {
+    return g_capacity_mah;
+}
+
+bool BpnmdPower::SetCapacityMah(int mah, bool persist) {
+    if (mah < kCapacityMinMah || mah > kCapacityMaxMah) {
+        ESP_LOGW(TAG, "capacity %d mAh out of range (%d..%d), ignored", mah,
+                 (int)kCapacityMinMah, (int)kCapacityMaxMah);
+        return false;
+    }
+    if (mah == g_capacity_mah) {
+        return true;
+    }
+    g_capacity_mah = mah;
+    if (persist) {
+        SaveCapBlob();
+        ESP_LOGI(TAG, "capacity set to %d mAh (persisted)", mah);
+    }
+    return true;
+}
+
+float BpnmdPower::charge_rate_mv_per_min() {
+    if (g_chg_count < 2) {
+        return 0.0f;
+    }
+    const int oldest = (g_chg_head - g_chg_count + kChgRing) % kChgRing;
+    const int newest = (g_chg_head - 1 + kChgRing) % kChgRing;
+    const uint32_t dt = g_chg[newest].up_s - g_chg[oldest].up_s;
+    const int dv = g_chg[newest].mv - g_chg[oldest].mv;
+    if (dt < 180 || dv <= 0) {
+        return 0.0f;
+    }
+    return (float)dv * 60.0f / (float)dt;
+}
+
+int BpnmdPower::ChargeMinutesLeft(int mv) {
+    if (mv <= 0) {
+        return -1;
+    }
+    const int full_mv = BpnmdBatteryModel::GetInstance().full_mv();
+    if (mv >= full_mv - 10) {
+        return 0;
+    }
+    const float rate = charge_rate_mv_per_min();
+    if (!(rate >= 0.05f)) {
+        return -1;   /* 还没攒够两个充电采样 */
+    }
+    int m = (int)((float)(full_mv - mv) / rate + 0.5f);
+    if (m < 0) {
+        m = 0;
+    }
+    if (m > kMaxMinutes) {
+        m = kMaxMinutes;
+    }
+    return m;
+}
+
+int BpnmdPower::capacity_est_mah() {
+    /* 没有电流采样电阻，绝对 mAh 测不出来；这里给的是"模型 mAh"：
+     * 用已学速率把满→空的全程折成分钟数，再乘模型电流。
+     * 换大/小电池时它会跟着变，用来对照标称值、判断兜底是否合理。 */
+    if (learned_buckets(0) + learned_buckets(1) < 2) {
+        return 0;
+    }
+    auto& model = BpnmdBatteryModel::GetInstance();
+    const int top = model.full_mv();
+    const int bot = model.empty_mv();
+    if (top - bot < 300) {
+        return 0;
+    }
+    float minutes = 0.0f;
+    int covered = 0;
+    for (int v = top; v > bot; v -= kBucketMv) {
+        int step = v - bot;
+        if (step > kBucketMv) {
+            step = kBucketMv;
+        }
+        const float rate = BucketRate(v - 1, false);
+        if (rate <= 0.0f) {
+            continue;
+        }
+        minutes += (float)step / rate;
+        covered += step;
+    }
+    if (covered < 150) {
+        return 0;
+    }
+    minutes *= (float)(top - bot) / (float)covered;   /* 按覆盖比例外推到全量程 */
+    const float i_ma = (float)ModelSystemMa(10);      /* 屏灭、10% 音量 */
+    return (int)(minutes / 60.0f * i_ma + 0.5f);
+}
+
 void BpnmdPower::SetScale(float s) {
     g_scale = ScaleValid(s) ? s : 1.0f;
 }
@@ -662,6 +912,7 @@ void BpnmdPower::ResetForTest() {
 
 void BpnmdPower::Init() {
     const bool had_scale = LoadScaleBlob();
+    const bool had_cap = LoadCapBlob();
     g_table_loaded = LoadRateTable();
     if (!g_table_loaded) {
         memset(&g_table, 0, sizeof(g_table));
@@ -676,7 +927,9 @@ void BpnmdPower::Init() {
     }
     ESP_LOGI(TAG,
              "model: buckets off=%d/%d on=%d/%d, history_learned=%d, "
-             "scale=%.2f%s",
+             "scale=%.2f%s, capacity=%d mAh%s",
              learned_buckets(0), (int)kBucketCount, learned_buckets(1),
-             (int)kBucketCount, learned, g_scale, had_scale ? "" : " (default)");
+             (int)kBucketCount, learned, g_scale, had_scale ? "" : " (default)",
+             g_capacity_mah, had_cap ? "" : " (kconfig default)");
 }
+

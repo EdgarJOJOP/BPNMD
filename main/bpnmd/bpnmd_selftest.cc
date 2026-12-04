@@ -8,6 +8,7 @@
 
 #include "bpnmd_dsp.h"
 #include "bpnmd_power.h"
+#include "bpnmd_battery.h"
 #include "bpnmd_undervolt.h"
 #include "bpnmd_service.h"
 
@@ -311,11 +312,18 @@ extern "C" int bpnmd_power_selftest_run(void) {
         BpnmdPower::FormatSpeech(r, p, sizeof(p));
         bool ok = true;
         if (r.charging) {
-            /* 充电中两边都不该出现"小时/分钟"，且都要说明充电状态 */
-            ok = (strstr(s, "小时") == nullptr) && (strstr(s, "分钟") == nullptr) &&
-                 (strstr(p, "小时") == nullptr) && (strstr(p, "分钟") == nullptr) &&
-                 (strstr(s, "充电") != nullptr || strstr(s, "充满") != nullptr) &&
-                 (strstr(p, "充电") != nullptr || strstr(p, "充满") != nullptr);
+            /* 充电中：两边都要说明充电状态；若已有充满 ETA，两边必须出现
+             * 同一个时长文本（屏幕"约N分钟"、语音"N分钟后充满"）。 */
+            const bool status_s =
+                (strstr(s, "充电") != nullptr) || (strstr(s, "充满") != nullptr);
+            const bool status_p =
+                (strstr(p, "充电") != nullptr) || (strstr(p, "充满") != nullptr);
+            ok = status_s && status_p;
+            if (ok && r.charge_minutes >= 0) {
+                char eta[40];
+                BpnmdPower::FormatDuration(r.charge_minutes, eta, sizeof(eta));
+                ok = (strstr(s, eta) != nullptr) && (strstr(p, eta) != nullptr);
+            }
         } else if (r.minutes_left <= 0) {
             ok = (strstr(s, "请充电") != nullptr) && (strstr(p, "请充电") != nullptr);
         } else {
@@ -474,6 +482,20 @@ extern "C" int bpnmd_power_selftest_run(void) {
         check("E7 learn a bucket",
               after_buckets > before_buckets && best_rate > 3.0f && best_rate < 5.0f,
               d7);
+
+        /* E14: 没学过的桶用"最近已学桶 × OCV 斜率比"外推。
+         * 与容量无关：rate = (I/C)·dV/dSOC，换容量只改公共倍数。
+         * 刚学的区间是 e7_mv..e7_mv-60，检查区间外一格（-80 / +20）能外推出
+         * 有限正速率，且不越界。 */
+        const float ext_down = BpnmdPower::NearestBucketRate(e7_mv - 80, false);
+        const float ext_up = BpnmdPower::NearestBucketRate(e7_mv + 20, false);
+        static char d14[128];
+        snprintf(d14, sizeof(d14), "@%d: down %.2f, up %.2f mV/min",
+                 e7_mv, (double)ext_down, (double)ext_up);
+        check("E14 nearest bucket extrapolation",
+              ext_down > 0.0f && ext_down < 200.0f &&
+                  ext_up > 0.0f && ext_up < 200.0f,
+              d14);
     }
 
     /* E11: 拔电后的两个学习窗必须被屏蔽。
@@ -497,6 +519,42 @@ extern "C" int bpnmd_power_selftest_run(void) {
     static char d12[96];
     snprintf(d12, sizeof(d12), "buckets %d -> %d after restore", iso_buckets, iso_after);
     check("E12 selftest isolation", iso_after == iso_buckets, d12);
+
+    /* E13: 标称容量可配置（运行时 + 边界钳位 + 恢复）。
+     * persist=false：自检不写 NVS，避免每次开机擦写 flash。 */
+    const int cap_saved = BpnmdPower::capacity_mah();
+    const bool cap_set = BpnmdPower::SetCapacityMah(2000, /*persist=*/false);
+    const bool cap_get = (BpnmdPower::capacity_mah() == 2000);
+    const bool cap_lo_reject =
+        !BpnmdPower::SetCapacityMah(BpnmdPower::kCapacityMinMah - 1, false);
+    const bool cap_hi_reject =
+        !BpnmdPower::SetCapacityMah(BpnmdPower::kCapacityMaxMah + 1, false);
+    const bool cap_restore = BpnmdPower::SetCapacityMah(cap_saved, false);
+    static char d13[160];
+    snprintf(d13, sizeof(d13),
+             "saved=%d set2000=%d get=%d lo_rej=%d hi_rej=%d restore=%d",
+             cap_saved, (int)cap_set, (int)cap_get, (int)cap_lo_reject,
+             (int)cap_hi_reject, (int)cap_restore);
+    check("E13 capacity configurable",
+          cap_set && cap_get && cap_lo_reject && cap_hi_reject && cap_restore, d13);
+
+    /* E15: 充电协同参数自洽。
+     *   - 充电偏移（IR+极化）必须在 0..400 mV 之间；
+     *   - 容量估计要么还没学出来（0），要么落在允许区间；
+     *   - 充电速率不能是负数/NaN。 */
+    const int chg_off = BpnmdBatteryModel::GetInstance().charge_offset_mv();
+    const int cap_est = BpnmdPower::capacity_est_mah();
+    const float rate_chg = BpnmdPower::charge_rate_mv_per_min();
+    const int rate_x100 = (int)(rate_chg * 100.0f);
+    static char d15[160];
+    snprintf(d15, sizeof(d15), "chg_off=%dmV cap_est=%dmAh rate_chg=%d.%02d mV/min",
+             chg_off, cap_est, rate_x100 / 100, rate_x100 % 100);
+    check("E15 charge fit sane",
+          chg_off >= 0 && chg_off <= 400 &&
+              (cap_est == 0 || (cap_est >= BpnmdPower::kCapacityMinMah &&
+                                cap_est <= BpnmdPower::kCapacityMaxMah)) &&
+              rate_chg >= 0.0f && std::isfinite(rate_chg),
+          d15);
 
     /* E8: 数字 LDO 偏移边界。只读校验，绝不写寄存器 ——
      * 写错档位会让整机当场不稳，自检不能干那种事。 */

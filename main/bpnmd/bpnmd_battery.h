@@ -27,10 +27,29 @@
  */
 class BpnmdBatteryModel {
 public:
+    /* 化学体系：决定 OCV 曲线形状、端点默认值与学习钳位范围。
+     * 形状跨电芯基本一致，所以不需要标定每颗电芯，只要选对体系。 */
+    enum Chemistry : uint8_t {
+        kChemLiIon = 0,    /* LCO/NCM/LMO：4.20 V 满、3.30 V 空 */
+        kChemLiFePO4 = 1,  /* LFP：3.65 V 满、2.90 V 空，3.2 V 附近是平台 */
+    };
+
     static BpnmdBatteryModel& GetInstance();
 
-    /* 从 NVS 载入学习结果；没有历史时用锂电通用默认值（4.20 V / 3.30 V）。 */
+    /* 从 NVS 载入学习结果；没有历史时按化学体系给默认端点。 */
     void Init();
+
+    /* 切换化学体系：端点回到该体系的默认值、学习标记清零并写 NVS。
+     * 换电池（LCO -> LFP 或反过来）时调用；同体系调用是空操作。 */
+    void SetChemistry(Chemistry chem);
+    Chemistry chemistry() const { return chem_; }
+
+    static int default_full_mv(Chemistry c) {
+        return c == kChemLiFePO4 ? 3650 : 4200;
+    }
+    static int default_empty_mv(Chemistry c) {
+        return c == kChemLiFePO4 ? 2900 : 3300;
+    }
 
     /* 喂一个采样，返回校准后的电量百分比 0..100。 */
     int Update(int mv, bool charging);
@@ -52,6 +71,11 @@ public:
     /* 最近一次是否有参数更新（用于打日志） */
     bool just_learned() const { return just_learned_; }
 
+    /* 充电时端电压相对静置 OCV 的偏移（IR + 极化，mV）。
+     * 插上充电器的瞬间用"端电压 - 最近静置电压"学，充电中把端电压减去它
+     * 再查曲线，避免一插电就跳到 90%+。 */
+    int charge_offset_mv() const { return chg_off_mv_; }
+
 private:
     BpnmdBatteryModel() = default;
 
@@ -60,9 +84,14 @@ private:
     void Save();
     void Load();
 
-    /* 学习区间（默认值给常见 4.2 V 锂电；学习后按实测端点替换） */
+    /* 学习区间（默认值随化学体系；学习后按实测端点替换） */
     int full_mv_ = 4200;
     int empty_mv_ = 3300;
+    Chemistry chem_ = kChemLiIon;
+    /* 充电端电压偏移（mV）与最近静置电压：用于充电中的百分比校正 */
+    int chg_off_mv_ = 0;
+    int rest_mv_ = 0;
+    bool last_charging_ = false;
 
     int percent_ = -1;
     int samples_ = 0;

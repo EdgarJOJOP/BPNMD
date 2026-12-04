@@ -45,21 +45,28 @@ static void bpnmd_power_report() {
         return;
     }
     const int mv = BpnmdPower::last_voltage_mv();
+    auto& model = BpnmdBatteryModel::GetInstance();
+    const bool full_now =
+        charging && (mv - model.charge_offset_mv()) >= model.full_mv() - 20;
     /* 与按键报告走同一个 BuildReport，且同样按"稳态屏灭"估算：
      * 屏只在按键后亮 3 秒，5 分钟粒度的放电记录必须看屏灭档，
      * 否则学习样本会被"恰好亮着屏"的样本污染。 */
     const BpnmdReport rep = BpnmdPower::BuildReport(
-        mv, level, svc.volume_percent(), charging, charging && mv >= 4180,
+        mv, level, svc.volume_percent(), charging, full_now,
         /*screen_on=*/false);
     ESP_LOGI(TAG, "pwr bat=%d%% %dmV chg=%d dis=%d vol=%d%% screen=%d est=%dmin "
                   "i=%dmA scale=%.2f model=%d/%dmV L%d%d",
              rep.battery_percent, rep.battery_mv, (int)rep.charging, (int)discharging,
              rep.volume_percent, (int)ui.screen_on(), rep.minutes_left,
              rep.current_ma, BpnmdPower::scale(),
-             BpnmdBatteryModel::GetInstance().full_mv(),
-             BpnmdBatteryModel::GetInstance().empty_mv(),
-             (int)BpnmdBatteryModel::GetInstance().learned_full(),
-             (int)BpnmdBatteryModel::GetInstance().learned_empty());
+             model.full_mv(), model.empty_mv(),
+             (int)model.learned_full(), (int)model.learned_empty());
+    /* 拟合结果：容量/充电偏移/充电速率/充满 ETA，供现场核对 */
+    ESP_LOGI(TAG, "fit cap_est=%dmAh cap_cfg=%dmAh chg_off=%dmV rate_chg=%.2fmV/min "
+                  "eta_full=%dmin chg=%d",
+             BpnmdPower::capacity_est_mah(), BpnmdPower::capacity_mah(),
+             model.charge_offset_mv(), (double)BpnmdPower::charge_rate_mv_per_min(),
+             rep.charge_minutes, (int)charging);
     BpnmdPowerLog::GetInstance().Add(rep.battery_mv, rep.battery_percent, rep.charging,
                                      (uint32_t)(esp_timer_get_time() / 1000000),
                                      /*screen_on=*/false, rep.volume_percent);

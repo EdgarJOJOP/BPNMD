@@ -1,4 +1,4 @@
-#include "bpnmd_battery.h"
+﻿#include "bpnmd_battery.h"
 
 #include <cstddef>
 #include <cstring>
@@ -13,7 +13,7 @@
 #define NVS_NS        "bbat"
 #define NVS_KEY       "model"
 #define MODEL_MAGIC   0x42544131u   /* "BTA1" */
-#define MODEL_VERSION 1
+#define MODEL_VERSION 2
 
 namespace {
 
@@ -29,11 +29,20 @@ constexpr int kPoints = 15;
 constexpr float kX[kPoints] = {0.000f, 0.111f, 0.222f, 0.333f, 0.389f,
                                0.444f, 0.500f, 0.556f, 0.667f, 0.722f,
                                0.778f, 0.833f, 0.889f, 0.944f, 1.000f};
-constexpr float kSoc[kPoints] = {0.0f, 1.0f, 3.0f, 8.0f, 15.0f,
-                                 25.0f, 35.0f, 50.0f, 65.0f, 72.0f,
-                                 80.0f, 85.0f, 90.0f, 95.0f, 100.0f};
+/* LCO/NCM/LMO：4.2 V 满、3.3 V 空，平台段在 3.7–3.9 V。 */
+constexpr float kSocLiIon[kPoints] = {0.0f, 1.0f, 3.0f, 8.0f, 15.0f,
+                                      25.0f, 35.0f, 50.0f, 65.0f, 72.0f,
+                                      80.0f, 85.0f, 90.0f, 95.0f, 100.0f};
+/* LiFePO4：3.65 V 满、2.9 V 空。LFP 的 OCV 在 3.25–3.35 V 之间非常平，
+ * 所以同样 15 个归一化点上，SOC 在低电压段上升更慢、高压段更陡。
+ * 数值取自常见 LFP 电芯的静置 OCV（每 50 mV 一个观测点，插值到本网格）。 */
+constexpr float kSocLiFePO4[kPoints] = {0.0f, 2.0f, 8.0f, 18.0f, 24.0f,
+                                        32.0f, 40.0f, 50.0f, 68.0f, 76.0f,
+                                        83.0f, 88.0f, 92.0f, 96.0f, 100.0f};
 
-struct ModelBlob {
+/* v1：只有端点与样本数（1.0.1 及以前写的）。
+ * v2：多一个"充电端电压偏移" chg_off_mv（插电时的 IR + 极化）。 */
+struct ModelBlobV1 {
     uint32_t magic;
     uint16_t version;
     uint16_t reserved;
@@ -43,15 +52,32 @@ struct ModelBlob {
     uint32_t crc;
 };
 
-uint32_t CalcCrc(const ModelBlob& b) {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(&b);
-    const size_t n = offsetof(ModelBlob, crc);
+struct ModelBlob {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    int32_t  full_mv;
+    int32_t  empty_mv;
+    uint32_t samples;
+    int32_t  chg_off_mv;
+    uint32_t crc;
+};
+
+uint32_t CalcCrcRaw(const uint8_t* p, size_t n) {
     uint32_t sum = 0x811C9DC5u;
     for (size_t i = 0; i < n; ++i) {
         sum ^= p[i];
         sum *= 16777619u;
     }
     return sum;
+}
+
+uint32_t CalcCrc(const ModelBlob& b) {
+    return CalcCrcRaw(reinterpret_cast<const uint8_t*>(&b), offsetof(ModelBlob, crc));
+}
+
+uint32_t CalcCrcV1(const ModelBlobV1& b) {
+    return CalcCrcRaw(reinterpret_cast<const uint8_t*>(&b), offsetof(ModelBlobV1, crc));
 }
 
 int AbsDiff(int a, int b) { return a > b ? a - b : b - a; }
@@ -64,8 +90,49 @@ BpnmdBatteryModel& BpnmdBatteryModel::GetInstance() {
 }
 
 void BpnmdBatteryModel::Init() {
-    Load();
+#ifdef CONFIG_BPNMD_BATTERY_CHEM_LFP
+    const Chemistry want = kChemLiFePO4;
+#else
+    const Chemistry want = kChemLiIon;
+#endif
+    chem_ = want;
+    full_mv_ = default_full_mv(want);
+    empty_mv_ = default_empty_mv(want);
+
+    Load();              /* 有效 blob 会把 chem_ 覆盖成上次记录值 */
+    if (chem_ != want) {
+        /* 化学体系是硬件属性：以编译配置为准。换了电池就重新编 LFP 版，
+         * 这里端点回到该体系默认值并清掉学习标记，随后重新学习。 */
+        chem_ = want;
+        full_mv_ = default_full_mv(want);
+        empty_mv_ = default_empty_mv(want);
+        learned_full_ = learned_empty_ = false;
+        percent_ = -1;
+        samples_ = 0;
+        dirty_ = true;
+        Save();
+        ESP_LOGW(TAG, "chemistry reset to compiled default (%d), endpoints %d/%d mV",
+                 (int)want, full_mv_, empty_mv_);
+    }
     nvs_ready_ = true;   /* nvs_flash_init 在 main() 里已做过 */
+}
+
+void BpnmdBatteryModel::SetChemistry(Chemistry chem) {
+    if (chem == chem_) {
+        return;
+    }
+    chem_ = chem;
+    full_mv_ = default_full_mv(chem);
+    empty_mv_ = default_empty_mv(chem);
+    learned_full_ = learned_empty_ = false;
+    percent_ = -1;
+    samples_ = 0;
+    dirty_ = true;
+    full_candidate_ = 0;
+    full_lock_ = false;
+    Save();
+    ESP_LOGW(TAG, "chemistry -> %d, endpoints reset to %d/%d mV",
+             (int)chem, full_mv_, empty_mv_);
 }
 
 void BpnmdBatteryModel::Load() {
@@ -75,24 +142,53 @@ void BpnmdBatteryModel::Load() {
                  full_mv_, empty_mv_);
         return;
     }
-    ModelBlob b{};
-    size_t len = sizeof(b);
-    const esp_err_t err = nvs_get_blob(h, NVS_KEY, &b, &len);
+    uint8_t raw[sizeof(ModelBlob)] = {0};
+    size_t len = sizeof(raw);
+    const esp_err_t err = nvs_get_blob(h, NVS_KEY, raw, &len);
     nvs_close(h);
-    if (err == ESP_OK && len == sizeof(b) && b.magic == MODEL_MAGIC &&
-        b.version == MODEL_VERSION && b.crc == CalcCrc(b)) {
-        full_mv_ = b.full_mv;
-        empty_mv_ = b.empty_mv;
-        samples_ = (int)b.samples;
+
+    bool ok = false;
+    if (err == ESP_OK && len == sizeof(ModelBlob)) {
+        ModelBlob b{};
+        memcpy(&b, raw, sizeof(b));
+        if (b.magic == MODEL_MAGIC && b.version == 2 && b.crc == CalcCrc(b)) {
+            full_mv_ = b.full_mv;
+            empty_mv_ = b.empty_mv;
+            samples_ = (int)b.samples;
+            chg_off_mv_ = b.chg_off_mv;
+            chem_ = (b.reserved <= (uint16_t)kChemLiFePO4)
+                        ? (Chemistry)b.reserved
+                        : kChemLiIon;
+            ok = true;
+            ESP_LOGI(TAG,
+                     "loaded model v2: full=%d empty=%d samples=%d chem=%d chg_off=%dmV",
+                     full_mv_, empty_mv_, samples_, (int)chem_, chg_off_mv_);
+        }
+    } else if (err == ESP_OK && len == sizeof(ModelBlobV1)) {
+        ModelBlobV1 b{};
+        memcpy(&b, raw, sizeof(b));
+        if (b.magic == MODEL_MAGIC && b.version == 1 && b.crc == CalcCrcV1(b)) {
+            full_mv_ = b.full_mv;
+            empty_mv_ = b.empty_mv;
+            samples_ = (int)b.samples;
+            chg_off_mv_ = 0;   /* v1 没学过充电偏移，交给插电时重新学 */
+            chem_ = (b.reserved <= (uint16_t)kChemLiFePO4)
+                        ? (Chemistry)b.reserved
+                        : kChemLiIon;
+            ok = true;
+            ESP_LOGI(TAG, "migrated model v1: full=%d empty=%d samples=%d chem=%d",
+                     full_mv_, empty_mv_, samples_, (int)chem_);
+        }
+    }
+    if (ok) {
         learned_full_ = true;
         learned_empty_ = true;
         saved_full_mv_ = full_mv_;
         saved_empty_mv_ = empty_mv_;
-        ESP_LOGI(TAG, "loaded model: full=%d empty=%d samples=%d mV",
-                 full_mv_, empty_mv_, samples_);
+        dirty_ = true;   /* 下次 Save() 顺手升级成 v2 */
     } else {
-        ESP_LOGW(TAG, "saved model invalid (err=%d), defaults full=%d empty=%d",
-                 (int)err, full_mv_, empty_mv_);
+        ESP_LOGW(TAG, "saved model invalid (err=%d len=%u), defaults full=%d empty=%d chem=%d",
+                 (int)err, (unsigned)len, full_mv_, empty_mv_, (int)chem_);
     }
 }
 
@@ -100,9 +196,11 @@ void BpnmdBatteryModel::Save() {
     ModelBlob b{};
     b.magic = MODEL_MAGIC;
     b.version = MODEL_VERSION;
+    b.reserved = (uint16_t)chem_;
     b.full_mv = full_mv_;
     b.empty_mv = empty_mv_;
     b.samples = (uint32_t)samples_;
+    b.chg_off_mv = chg_off_mv_;
     b.crc = CalcCrc(b);
 
     nvs_handle_t h;
@@ -132,12 +230,13 @@ float BpnmdBatteryModel::CurvePercentF(int mv) const {
     if (mv >= full_mv_) return 100.0f;
     const int span_mv = full_mv_ - empty_mv_;
     if (span_mv <= 0) return 0.0f;
+    const float* soc = (chem_ == kChemLiFePO4) ? kSocLiFePO4 : kSocLiIon;
     const float x = (float)(mv - empty_mv_) / (float)span_mv;
     for (int i = 1; i < kPoints; ++i) {
         if (x <= kX[i]) {
             const float dx = kX[i] - kX[i - 1];
             const float t = dx > 1e-6f ? (x - kX[i - 1]) / dx : 0.0f;
-            return kSoc[i - 1] + (kSoc[i] - kSoc[i - 1]) * t;
+            return soc[i - 1] + (soc[i] - soc[i - 1]) * t;
         }
     }
     return 100.0f;
@@ -169,18 +268,46 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
     }
     last_mv_ = mv;
 
+    /* 静置电压：不充电且已稳定 >= 2 分钟，记成"准 OCV"，作为插电前参考 */
+    if (!charging && stable_ms_ >= 120000) {
+        rest_mv_ = (rest_mv_ == 0) ? mv : (rest_mv_ * 7 + mv) / 8;
+    }
+    /* 插上充电器的瞬间：端电压 - 静置电压 = IR + 极化，学成充电偏移。
+     * 以后充电中把端电压减去它再查 OCV 曲线，避免"一插电就 90%"。 */
+    if (charging && !last_charging_ && rest_mv_ > 0) {
+        int off = mv - rest_mv_;
+        if (off < 0) off = 0;
+        if (off > 400) off = 400;
+        const int before = chg_off_mv_;
+        chg_off_mv_ = (chg_off_mv_ == 0) ? off : (chg_off_mv_ * 3 + off) / 4;
+        if (AbsDiff(chg_off_mv_, before) >= 3) {
+            dirty_ = true;
+            ESP_LOGI(TAG, "charge offset learned: %d mV (this plug %d, rest %d)",
+                     chg_off_mv_, off, rest_mv_);
+        }
+    }
+    last_charging_ = charging;
+
+    /* 充电中把端电压还原成近似 OCV 再查曲线；放电直接用端电压 */
+    const int mv_eff = charging ? (mv - chg_off_mv_) : mv;
+
     /* ---- 1. 满充端点学习 ----
      * 充电中、电压进入区间上 15%、连续 30 次采样满足（10 s 周期约 5 分钟）
-     * => 认定确实充满。用 EMA(0.2) 平滑充电 CV 阶段的纹波，钳在 4050..4250。 */
+     * => 认定确实充满。用 EMA(0.2) 平滑充电 CV 阶段的纹波；
+     * 钳位范围随化学体系：LCO/NCM 4050..4250，LFP 3500..3700。 */
     const int span_mv = full_mv_ - empty_mv_;
     const bool near_full = charging && span_mv > 0 &&
-                           mv >= empty_mv_ + span_mv * 85 / 100;
+                           mv_eff >= empty_mv_ + span_mv * 85 / 100;
     if (near_full) {
         if (++full_candidate_ >= 30) {
             full_candidate_ = 0;
+            /* 端点学习用原始端电压：CV 段电流已很小，端电压≈OCV；
+             * 用校正值反而会被固定偏移一点点拉低，长期漂移。 */
             int target = (full_mv_ * 4 + mv) / 5;
-            if (target < 4050) target = 4050;
-            if (target > 4250) target = 4250;
+            const int f_lo = (chem_ == kChemLiFePO4) ? 3500 : 4050;
+            const int f_hi = (chem_ == kChemLiFePO4) ? 3700 : 4250;
+            if (target < f_lo) target = f_lo;
+            if (target > f_hi) target = f_hi;
             if (!learned_full_ || AbsDiff(target, full_mv_) >= 5) {
                 full_mv_ = target;
                 learned_full_ = true;
@@ -200,8 +327,10 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
                             stable_ms_ >= 60000;
     if (near_empty) {
         int target = (empty_mv_ * 4 + mv) / 5;
-        if (target < 3000) target = 3000;
-        if (target > 3450) target = 3450;
+        const int e_lo = (chem_ == kChemLiFePO4) ? 2700 : 3000;
+        const int e_hi = (chem_ == kChemLiFePO4) ? 3100 : 3450;
+        if (target < e_lo) target = e_lo;
+        if (target > e_hi) target = e_hi;
         if (!learned_empty_ || AbsDiff(target, empty_mv_) >= 5) {
             empty_mv_ = target;
             learned_empty_ = true;
@@ -211,7 +340,7 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
     }
 
     /* ---- 3. 百分比 + 静置 OCV 修正 ---- */
-    int pct = CurvePercent(mv);
+    int pct = CurvePercent(mv_eff);
 
     /* 静置 >= 2 分钟后，电压就是 OCV，把显示慢慢拉向曲线值（互补滤波，
      * 每次只走 1/10），这样"自动校准"不会让数字突然跳。 */
@@ -224,9 +353,9 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
      * 旧实现要求电压跌到 full-60 mV 才解锁：拔电后负载压降只有几十 mV，
      * 100% 会被钉住好几分钟，同一个电量在"刚拔电"和"一分钟后再看"
      * 会给出差很多的续航。 */
-    if (charging && mv >= full_mv_ - 20) {
+    if (charging && mv_eff >= full_mv_ - 20) {
         full_lock_ = true;
-    } else if (!charging || mv < full_mv_ - 60) {
+    } else if (!charging || mv_eff < full_mv_ - 60) {
         full_lock_ = false;
     }
     if (full_lock_) {
@@ -255,3 +384,6 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
     }
     return percent_;
 }
+
+
+

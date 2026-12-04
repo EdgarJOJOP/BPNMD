@@ -200,9 +200,14 @@ public:
         return is_charging_;
     }
 
-    /* 充电中且电压到达锂电恒压上限（4.18 V）→ 视为充满（此时充电脚仍为高）。 */
+    /* 充电中且（扣掉充电偏移后的）电压到达该化学体系的恒压上限 → 视为充满。
+     * 阈值取自学习模型的满电端点 -20 mV：LCO/NCM 约 4.18 V，LiFePO4 约 3.63 V；
+     * 充电偏移（IR + 极化）也来自学习模型，插电瞬间学一次。 */
     bool IsFull() {
-        return is_charging_ && GetBatteryVoltageMv() >= 4180;
+        auto& model = BpnmdBatteryModel::GetInstance();
+        const int full_mv = model.full_mv();
+        const int off = model.charge_offset_mv();
+        return is_charging_ && (GetBatteryVoltageMv() - off) >= full_mv - 20;
     }
 
     /* 按键查询电量时强制刷新一次 ADC，避免拿到 10 秒前的旧值。 */

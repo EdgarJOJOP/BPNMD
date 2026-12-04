@@ -43,6 +43,7 @@ struct BpnmdReport {
     int volume_percent;   /* 0..100 */
     int current_ma;       /* 兜底模型的等效电流 mA（诊断用） */
     int minutes_left;     /* 预计可用分钟；<0 表示不估算（充电中 / 无数据） */
+    int charge_minutes;   /* 充电中：预计还要多少分钟充满；<0 = 还没测出充电速率 */
     bool charging;
     bool full;
 };
@@ -53,7 +54,24 @@ public:
     static constexpr int kSystemBaseMa = 80;
     static constexpr int kAmpQuiescentMa = 8;
     static constexpr int kBacklightMa = 30;
-    static constexpr int kCapacityMah = 500;
+
+    /*
+     * 电池标称容量（mAh）。只影响两处：
+     *   1) 完全没有实测数据的电压段的兜底速率（首次上电的深放电区间）；
+     *   2) 由已学速率反推的"等效电流"（诊断 / 兜底优先级）。
+     * 续航分钟数本身是 Σ(mV / mV每分)，不含容量项 —— 所以换 2000 mAh
+     * 或 200 mAh 的电池，学过的电压段自动正确，没学过的段靠最近桶外推。
+     *
+     * 默认值来自 Kconfig（CONFIG_BPNMD_BATTERY_MAH），运行时可用
+     * SetCapacityMah() 覆盖并写 NVS（bpwr/cap），不需要改代码重编。
+     */
+#ifdef CONFIG_BPNMD_BATTERY_MAH
+    static constexpr int kCapacityDefaultMah = CONFIG_BPNMD_BATTERY_MAH;
+#else
+    static constexpr int kCapacityDefaultMah = 500;
+#endif
+    static constexpr int kCapacityMinMah = 100;
+    static constexpr int kCapacityMaxMah = 20000;
 
     /* 电压桶速率表 */
     static constexpr int kBucketMv = 20;
@@ -99,9 +117,23 @@ public:
     /* 诊断 / 自检 */
     static int learned_buckets(int load_profile);
     static float BucketRate(int mv, bool screen_on);
+    /* 用最近的已学桶按 OCV 斜率比外推出来的速率；0 = 附近没有可用数据。
+     * 与容量无关：rate ∝ dV/dSOC，同电流下换容量只改倍数、不改比例。 */
+    static float NearestBucketRate(int mv, bool screen_on);
     static float DefaultRate(int mv, int volume_percent, bool screen_on);
     /* 从已学桶反推的等效电流（mA）：0 表示还没有可用的桶 */
     static float LearnedEquivMa(bool screen_on);
+    /* 标称容量（mAh）：默认来自 Kconfig，可被 NVS 覆盖。
+     * persist=false 只改运行时值（自检用，避免每次开机写 flash）。 */
+    static int capacity_mah();
+    static bool SetCapacityMah(int mah, bool persist = true);
+    /* 用已学速率反推出来的容量（"模型 mAh"）：没有电流采样电阻，
+     * 绝对 mAh 无法实测，这个值 = Σ(ΔmV/rate) × 模型电流，用于诊断/对照。 */
+    static int capacity_est_mah();
+    /* 充电速率（mV/min）：用插电期间的采样实测，<0.05 视为还没测出来。 */
+    static float charge_rate_mv_per_min();
+    /* 充电中预计还要多少分钟充满；<0 = 还没测出充电速率 */
+    static int ChargeMinutesLeft(int mv);
     static float scale();
     static void SetScale(float s);
     static int scale_samples();

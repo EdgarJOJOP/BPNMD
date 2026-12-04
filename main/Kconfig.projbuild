@@ -155,6 +155,36 @@ config BPNMD_HAS_DISPLAY
       SPI TFT 没有可靠的自动插入检测。若你的板子没焊屏幕，
       关掉此项：固件不初始化 LVGL 界面，只保留 BOOT 报告与音频。
 
+choice BPNMD_BATTERY_CHEM
+    prompt "BPNMD: battery chemistry"
+    depends on BOARD_TYPE_BPNMD_1_54TFT
+    default BPNMD_BATTERY_CHEM_LIION
+    help
+        决定 OCV 曲线形状、满/空端点默认值与端点学习的钳位范围。
+        LCO/NCM/LMO：4.20 V 满、3.30 V 空；LiFePO4：3.65 V 满、2.90 V 空。
+        化学体系是硬件属性：换电池后按新体系重新编译，固件会把端点
+        重置为该体系的默认值并重新学习。
+
+config BPNMD_BATTERY_CHEM_LIION
+    bool "Li-ion 4.2 V (LCO/NCM/LMO)"
+
+config BPNMD_BATTERY_CHEM_LFP
+    bool "LiFePO4 3.65 V (LFP)"
+
+endchoice
+
+config BPNMD_BATTERY_MAH
+    int "BPNMD: battery nominal capacity (mAh)"
+    depends on BOARD_TYPE_BPNMD_1_54TFT
+    range 100 20000
+    default 500
+    help
+        只影响两处：完全没有实测数据的电压段的兜底速率、以及由已学速率
+        反推的等效电流（诊断用）。续航分钟数是 Σ(mV / mV每分)，不含容量项，
+        所以换 2000 mAh 或 200 mAh 电池时，学过的电压段自动正确，
+        没走过的段用最近的已学桶按 OCV 斜率比外推（同样与容量无关）。
+        运行时也可以调用 BpnmdPower::SetCapacityMah() 覆盖并写 NVS。
+
 config RESPEAKER_I2S_EXTERNAL_CLOCK_48K
     bool "ReSpeaker: XMOS supplies 48 kHz I2S clocks"
     depends on BOARD_TYPE_SEEED_XIAO_ESP32S3_RESPEAKER_XVF3800
