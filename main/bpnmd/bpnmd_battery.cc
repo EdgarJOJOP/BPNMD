@@ -1,4 +1,4 @@
-﻿#include "bpnmd_battery.h"
+#include "bpnmd_battery.h"
 
 #include <cstddef>
 #include <cstring>
@@ -246,6 +246,43 @@ int BpnmdBatteryModel::CurvePercent(int mv) const {
     return (int)(CurvePercentF(mv) + 0.5f);
 }
 
+/* 局部 dSOC/dV（%/mV）。LFP 平台段曲线很平，这里会得到很大的斜率，
+ * 这是对的：同样 10 mV 在 LFP 上就是几十个百分点。 */
+float BpnmdBatteryModel::LocalSlopePct(int mv) const {
+    const float lo = CurvePercentF(mv - 4);
+    const float hi = CurvePercentF(mv + 4);
+    float s = (hi - lo) / 8.0f;
+    if (s < 0.002f) {
+        s = 0.002f;
+    }
+    return s;
+}
+
+void BpnmdBatteryModel::PushWindow(int mv, uint32_t ms) {
+    win_mv_[win_head_] = (int16_t)mv;
+    win_ms_[win_head_] = ms;
+    win_head_ = (win_head_ + 1) % kWinN;
+    if (win_n_ < kWinN) {
+        ++win_n_;
+    }
+}
+
+float BpnmdBatteryModel::window_rate_mv_min() const {
+    /* 无效用 -999 当哨兵：CV 段电压本来就会微降（-0.3 mV/min 左右），
+     * 真实的负速率必须被当作有效值，不能用 -1 混在一起。 */
+    if (win_n_ < 2) {
+        return kRateInvalid;
+    }
+    const int oldest = (win_head_ - win_n_ + kWinN) % kWinN;
+    const int newest = (win_head_ - 1 + kWinN) % kWinN;
+    const uint32_t dt_ms = win_ms_[newest] - win_ms_[oldest];
+    const int dv = win_mv_[newest] - win_mv_[oldest];
+    if (dt_ms < 240000) {   /* 至少 4 分钟窗口才有意义 */
+        return kRateInvalid;
+    }
+    return (float)dv * 60000.0f / (float)dt_ms;
+}
+
 int BpnmdBatteryModel::Update(int mv, bool charging) {
     just_learned_ = false;
     if (mv <= 0) {
@@ -274,6 +311,7 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
     }
     /* 插上充电器的瞬间：端电压 - 静置电压 = IR + 极化，学成充电偏移。
      * 以后充电中把端电压减去它再查 OCV 曲线，避免"一插电就 90%"。 */
+    const bool chg_edge = (charging != last_charging_);
     if (charging && !last_charging_ && rest_mv_ > 0) {
         int off = mv - rest_mv_;
         if (off < 0) off = 0;
@@ -287,33 +325,50 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
         }
     }
     last_charging_ = charging;
+    if (chg_edge) {
+        /* 插拔瞬间端电压会跳一个偏移量，积分必须从这里重新锚定，
+         * 否则会把这次跳变当成真实电量变化。 */
+        soc_f_ = -1.0f;
+        last_mv_eff_ = 0;
+    }
 
     /* 充电中把端电压还原成近似 OCV 再查曲线；放电直接用端电压 */
     const int mv_eff = charging ? (mv - chg_off_mv_) : mv;
 
-    /* ---- 1. 满充端点学习 ----
-     * 充电中、电压进入区间上 15%、连续 30 次采样满足（10 s 周期约 5 分钟）
-     * => 认定确实充满。用 EMA(0.2) 平滑充电 CV 阶段的纹波；
-     * 钳位范围随化学体系：LCO/NCM 4050..4250，LFP 3500..3700。 */
+    /* ---- 1. 充满平台：充电中、接近满电区间、5 分钟窗口内电压几乎不动
+     * （充电器进入 CV 段）-> 认定充满：SoC 锁 100%，并把满电端点学成实测
+     * 平台电压。这是"充满显示不准"的根治办法：只依赖"充电电压不再上升"
+     * 这个可观测事实，不依赖绝对电压标定（ADC/分压有偏差也能判对）。
+     * 反过来，CC 段（电压还在涨）绝不提前学端点，避免把 4.0 V 当满电。 */
+    PushWindow(mv_eff, (uint32_t)(now_us / 1000));
+    const float rate5 = window_rate_mv_min();
+    const int soc_ocv = CurvePercent(mv_eff);
+    soc_ocv_ = soc_ocv;
     const int span_mv = full_mv_ - empty_mv_;
-    const bool near_full = charging && span_mv > 0 &&
-                           mv_eff >= empty_mv_ + span_mv * 85 / 100;
-    if (near_full) {
-        if (++full_candidate_ >= 30) {
-            full_candidate_ = 0;
-            /* 端点学习用原始端电压：CV 段电流已很小，端电压≈OCV；
-             * 用校正值反而会被固定偏移一点点拉低，长期漂移。 */
-            int target = (full_mv_ * 4 + mv) / 5;
-            const int f_lo = (chem_ == kChemLiFePO4) ? 3500 : 4050;
-            const int f_hi = (chem_ == kChemLiFePO4) ? 3700 : 4250;
-            if (target < f_lo) target = f_lo;
-            if (target > f_hi) target = f_hi;
-            if (!learned_full_ || AbsDiff(target, full_mv_) >= 5) {
-                full_mv_ = target;
-                learned_full_ = true;
-                just_learned_ = true;
-                dirty_ = true;
-            }
+
+    const bool near_top = charging && mv_eff >= full_mv_ - 150;
+    /* CV 段电压会停住、甚至随温度/涓流微降（实测 -0.4 mV/min），
+     * 所以判据是"不再上升"，不是"速率 >= 0"；无效窗口(kRateInvalid)排除。 */
+    const bool flat = (rate5 > -900.0f) && (rate5 < 0.5f);
+    if (near_top && flat) {
+        plateau_ms_ += (uint32_t)(dt_ms > 0 ? dt_ms : 0);
+    } else {
+        plateau_ms_ = 0;
+    }
+    plateau_ = charging && plateau_ms_ >= 300000;   /* 连续 5 分钟平台 */
+
+    if (plateau_) {
+        int target = mv_eff;
+        const int f_lo = (chem_ == kChemLiFePO4) ? 3300 : 3600;
+        const int f_hi = (chem_ == kChemLiFePO4) ? 3750 : 4300;
+        if (target < f_lo) target = f_lo;
+        if (target > f_hi) target = f_hi;
+        if (!learned_full_ || AbsDiff(target, full_mv_) >= 5) {
+            full_mv_ = target;
+            learned_full_ = true;
+            just_learned_ = true;
+            dirty_ = true;
+            ESP_LOGI(TAG, "full endpoint learned at charge plateau: %d mV", full_mv_);
         }
     } else {
         full_candidate_ = 0;
@@ -327,8 +382,8 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
                             stable_ms_ >= 60000;
     if (near_empty) {
         int target = (empty_mv_ * 4 + mv) / 5;
-        const int e_lo = (chem_ == kChemLiFePO4) ? 2700 : 3000;
-        const int e_hi = (chem_ == kChemLiFePO4) ? 3100 : 3450;
+        const int e_lo = (chem_ == kChemLiFePO4) ? 2600 : 2900;
+        const int e_hi = (chem_ == kChemLiFePO4) ? 3250 : 3550;
         if (target < e_lo) target = e_lo;
         if (target > e_hi) target = e_hi;
         if (!learned_empty_ || AbsDiff(target, empty_mv_) >= 5) {
@@ -339,33 +394,49 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
         }
     }
 
-    /* ---- 3. 百分比 + 静置 OCV 修正 ---- */
-    int pct = CurvePercent(mv_eff);
-
-    /* 静置 >= 2 分钟后，电压就是 OCV，把显示慢慢拉向曲线值（互补滤波，
-     * 每次只走 1/10），这样"自动校准"不会让数字突然跳。 */
-    if (!charging && stable_ms_ >= 120000 && percent_ >= 0) {
-        pct = (pct * 9 + percent_) / 10;
+    /* ---- 3. 动态 SoC ----
+     *   - 充满平台：直接 100%（见步骤 1）
+     *   - 静置 >= 2 分钟：电压就是 OCV，锚定曲线值
+     *   - 充电 / 放电过程中：按 ΔSOC = ΔV × dSOC/dV 逐步积分（这才是
+     *     "用动态数据算电量"），再缓慢向 OCV 靠拢，避免长期积分漂移。 */
+    if (plateau_) {
+        soc_f_ = 100.0f;
+    } else if (full_lock_) {
+        soc_f_ = 100.0f;
+    } else if (!charging && stable_ms_ >= 120000) {
+        soc_f_ = (float)soc_ocv;
+    } else if (soc_f_ < 0.0f) {
+        soc_f_ = (float)soc_ocv;
+    } else {
+        const float slope = LocalSlopePct(mv_eff);
+        if (last_mv_eff_ > 0) {
+            soc_f_ += (float)(mv_eff - last_mv_eff_) * slope;
+        }
+        /* 向 OCV 缓慢靠拢：充电 2%/采样、放电 1%/采样（10 s 一次） */
+        soc_f_ += ((float)soc_ocv - soc_f_) * (charging ? 0.02f : 0.01f);
     }
+    last_mv_eff_ = mv_eff;
+    if (soc_f_ < 0.0f) soc_f_ = 0.0f;
+    if (soc_f_ > 100.0f) soc_f_ = 100.0f;
+    int pct = (int)(soc_f_ + 0.5f);
 
     /* ---- 4. 满充锁（补电时不掉格） ----
-     * 只在"正在充电"时锁 100%，一拔充电器立即解除。
-     * 旧实现要求电压跌到 full-60 mV 才解锁：拔电后负载压降只有几十 mV，
-     * 100% 会被钉住好几分钟，同一个电量在"刚拔电"和"一分钟后再看"
-     * 会给出差很多的续航。 */
-    if (charging && mv_eff >= full_mv_ - 20) {
+     * 平台（CV 段）或接近满电端点都算充满；一拔充电器且电压明显回落才解除。 */
+    if (plateau_ || (charging && mv_eff >= full_mv_ - 20)) {
         full_lock_ = true;
     } else if (!charging || mv_eff < full_mv_ - 60) {
         full_lock_ = false;
     }
     if (full_lock_) {
+        soc_f_ = 100.0f;
         pct = 100;
     }
 
     /* ---- 5. 迟滞：小幅抖动保持原值，但最多保持 5 分钟 ----
      * 旧实现只看 stable_ms_ < 120 s：平台段电压每 10 s 只动 1-2 mV，
      * 迟滞一旦命中就一直命中，显示电量能在同一格卡十几分钟再突然跳 3 格。 */
-    if (percent_ >= 0 && AbsDiff(pct, percent_) <= 2 && hold_ms_ < 300000) {
+    if (!full_lock_ && percent_ >= 0 && AbsDiff(pct, percent_) <= 2 &&
+        hold_ms_ < 300000) {
         hold_ms_ += (int)dt_ms;
         pct = percent_;
     } else {
@@ -384,6 +455,8 @@ int BpnmdBatteryModel::Update(int mv, bool charging) {
     }
     return percent_;
 }
+
+
 
 
 

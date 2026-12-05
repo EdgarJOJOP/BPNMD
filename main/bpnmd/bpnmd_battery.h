@@ -75,12 +75,27 @@ public:
      * 插上充电器的瞬间用"端电压 - 最近静置电压"学，充电中把端电压减去它
      * 再查曲线，避免一插电就跳到 90%+。 */
     int charge_offset_mv() const { return chg_off_mv_; }
+    /* 充电是否已经进入"电压不再上升"的平台（CV 段）：这是 100% 的锚点。
+     * 不依赖绝对电压标定，所以换电池/ADC 有偏差也能判对。 */
+    bool plateau() const { return plateau_; }
+    /* 是否判定已充满：充电平台（CV 段）或电压到了满电端点。
+     * 屏幕"已充满"/IsFull() 必须都用这个，不能再各算一套阈值。 */
+    bool full_detected() const { return full_lock_ || plateau_; }
+    /* 5 分钟窗口速率（mV/min，正=上升，负=下降，0=完全静止）：
+     * kRateInvalid(-999) = 样本不足或窗口太短。 */
+    static constexpr float kRateInvalid = -999.0f;
+    float window_rate_mv_min() const;
+    /* 纯 OCV 查表得到的百分比（诊断对照，不含积分） */
+    int soc_ocv() const { return soc_ocv_; }
 
 private:
     BpnmdBatteryModel() = default;
 
     float CurvePercentF(int mv) const;
     int CurvePercent(int mv) const;
+    /* 曲线在 mv 处的局部斜率 dSOC/dV（%/mV），用于 ΔV 积分 */
+    float LocalSlopePct(int mv) const;
+    void PushWindow(int mv, uint32_t ms);
     void Save();
     void Load();
 
@@ -92,6 +107,21 @@ private:
     int chg_off_mv_ = 0;
     int rest_mv_ = 0;
     bool last_charging_ = false;
+
+    /* 动态 SoC：静置锚定 OCV，充/放电中按 ΔV × dSOC/dV 积分。
+     * soc_f_ = 当前滤波后的 SoC（%），soc_ocv_ = 纯查表值（诊断）。 */
+    float soc_f_ = -1.0f;
+    int soc_ocv_ = -1;
+    int last_mv_eff_ = -1;
+
+    /* 5 分钟窗口：约 10 s 一个采样，48 个 ≈ 8 分钟，用来判"充电平台"。 */
+    static constexpr int kWinN = 48;
+    int16_t win_mv_[kWinN] = {};
+    uint32_t win_ms_[kWinN] = {};
+    int win_head_ = 0;
+    int win_n_ = 0;
+    uint32_t plateau_ms_ = 0;
+    bool plateau_ = false;
 
     int percent_ = -1;
     int samples_ = 0;

@@ -8,6 +8,8 @@
 #include <driver/gpio.h>
 #include "bpnmd/bpnmd_battery.h"
 #include <esp_adc/adc_oneshot.h>
+#include <esp_adc/adc_cali.h>
+#include <esp_adc/adc_cali_scheme.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/FreeRTOS.h>
@@ -26,6 +28,9 @@ private:
     float battery_voltage_ = 0.0f;
     bool is_charging_ = false;
     bool is_low_battery_ = false;
+    /* 最近一次换算：cal=校准值，raw=线性换算值（诊断对比） */
+    int cal_mv_ = 0;
+    int raw_mv_ = 0;
     int ticks_ = 0;
     /* 10 秒采样一次：电量显示更及时，ADC 单次转换只有几十微秒，功耗可忽略。
      * 旧值 60 秒会让"按键查电量"拿到一分钟前的数据。 */
@@ -35,6 +40,10 @@ private:
     const int kLowBatteryLevel = 20;
 
     adc_oneshot_unit_handle_t adc_handle_;
+    /* eFuse 校准后的 raw->mV 换算句柄。裸线性换算（raw/4095*3300）在
+     * ESP32-S3 的 12 dB 档上误差可达 3~6%，会把"充满"读成 70% 多。 */
+    adc_cali_handle_t cali_handle_ = nullptr;
+    bool cali_ok_ = false;
     /* 按键任务（RefreshNow）与 1 s 采样定时器会并发进 ADC：
      * adc_values_ 是 std::vector，并发 push_back/erase 会踩坏堆。 */
     SemaphoreHandle_t adc_mutex_ = nullptr;
@@ -110,7 +119,22 @@ private:
          * 端点由"确实充满""确实放空"自动学习并写 NVS，
          * 迟滞、满充锁（补电不掉格）、静置 OCV 修正都在模型内部完成。
          */
-        battery_voltage_ = (float)average_adc / 4095.0f * 3300.0f * 2.0f;
+        /* raw -> 引脚 mV：优先用 eFuse 校准曲线（误差约 1%），校准不可用时
+         * 退回线性换算（ESP32-S3 的 12 dB 档线性误差可达 3~6%）——这就是
+         * "充满却显示 70%" 的物理根源之一。 */
+        int pin_mv = -1;
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+        if (cali_ok_) {
+            int v = 0;
+            if (adc_cali_raw_to_voltage(cali_handle_, (int)average_adc, &v) == ESP_OK) {
+                pin_mv = v;
+            }
+        }
+#endif
+        const float linear_mv = (float)average_adc / 4095.0f * 3300.0f;
+        battery_voltage_ = (pin_mv > 0 ? (float)pin_mv : linear_mv) * 2.0f;
+        cal_mv_ = (int)battery_voltage_;
+        raw_mv_ = (int)(linear_mv * 2.0f);
         battery_level_ = (uint32_t)BpnmdBatteryModel::GetInstance().Update(
             (int)battery_voltage_, is_charging_);
 
@@ -127,15 +151,15 @@ private:
 
         /* 只在电压变化 >= 25 mV（或首次采样）时打印：
          * 3 mV 阈值在放电时几乎每 10 秒都会触发，日志量太大。 */
-        const int now_mv = (int)((float)average_adc / 4095.0f * 3300.0f * 2.0f);
+        const int now_mv = cal_mv_;
         static int last_log_mv = -1;
         const int delta = (now_mv > last_log_mv) ? (now_mv - last_log_mv)
                                                  : (last_log_mv - now_mv);
         if (last_log_mv < 0 || delta >= 25) {
             last_log_mv = now_mv;
             ESP_LOGI("PowerManager",
-                     "adc=%d avg=%lu vbat=%dmV pct=%lu%% chg=%d",
-                     adc_value, (unsigned long)average_adc, now_mv,
+                     "adc=%d avg=%lu vbat=%dmV linear=%dmV pct=%lu%% chg=%d",
+                     adc_value, (unsigned long)average_adc, now_mv, raw_mv_,
                      (unsigned long)battery_level_, (int)is_charging_);
         }
         if (adc_mutex_ != nullptr) {
@@ -181,6 +205,22 @@ public:
             .bitwidth = ADC_BITWIDTH_12,
         };
         ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle_, ADC_CHANNEL_6, &chan_config));
+
+        /* eFuse 曲线拟合校准：raw -> 引脚真实 mV。失败就退回线性换算，
+         * 不影响启动。 */
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+        adc_cali_curve_fitting_config_t cali_cfg = {};
+        cali_cfg.unit_id = ADC_UNIT_2;
+        cali_cfg.chan = ADC_CHANNEL_6;
+        cali_cfg.atten = ADC_ATTEN_DB_12;
+        cali_cfg.bitwidth = ADC_BITWIDTH_12;
+        if (adc_cali_create_scheme_curve_fitting(&cali_cfg, &cali_handle_) == ESP_OK) {
+            cali_ok_ = true;
+            ESP_LOGI("PowerManager", "ADC curve-fitting calibration enabled");
+        } else {
+            ESP_LOGW("PowerManager", "ADC calibration unavailable, using linear scale");
+        }
+#endif
     }
 
     ~PowerManager() {
@@ -191,6 +231,11 @@ public:
         if (adc_handle_) {
             adc_oneshot_del_unit(adc_handle_);
         }
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+        if (cali_handle_) {
+            adc_cali_delete_scheme_curve_fitting(cali_handle_);
+        }
+#endif
     }
 
     bool IsCharging() {
@@ -200,14 +245,11 @@ public:
         return is_charging_;
     }
 
-    /* 充电中且（扣掉充电偏移后的）电压到达该化学体系的恒压上限 → 视为充满。
-     * 阈值取自学习模型的满电端点 -20 mV：LCO/NCM 约 4.18 V，LiFePO4 约 3.63 V；
-     * 充电偏移（IR + 极化）也来自学习模型，插电瞬间学一次。 */
+    /* 充电中且模型判定已充满 → 视为充满。
+     * 判据全部来自学习模型（full_detected = 充电平台 || 扣掉充电偏移后到达满电端点），
+     * 屏幕、语音、Board 接口共用同一个判断，避免三处阈值各算一套。 */
     bool IsFull() {
-        auto& model = BpnmdBatteryModel::GetInstance();
-        const int full_mv = model.full_mv();
-        const int off = model.charge_offset_mv();
-        return is_charging_ && (GetBatteryVoltageMv() - off) >= full_mv - 20;
+        return is_charging_ && BpnmdBatteryModel::GetInstance().full_detected();
     }
 
     /* 按键查询电量时强制刷新一次 ADC，避免拿到 10 秒前的旧值。 */
@@ -252,12 +294,20 @@ public:
      * 说明这块板的 2:1 分压成立；若换板或换了分压电阻，必须按实测重新标定。
      */
     int GetBatteryVoltageMv() {
+        /* 用最近一次校准换算的结果；还没采到时才退回线性估算。 */
+        if (battery_voltage_ > 1.0f) {
+            return (int)battery_voltage_;
+        }
         const int raw = GetRawAdc();
         if (raw <= 0) {
             return 0;
         }
         return (int)((float)raw / 4095.0f * 3300.0f * 2.0f);
     }
+
+    /* 诊断：同一时刻的校准值 / 线性换算值，用于核对 ADC 校准效果。 */
+    int last_cal_mv() { return cal_mv_; }
+    int last_raw_mv() { return raw_mv_; }
 
     /* 充电检测脚的原始电平（1 = 检测到充电器），用于串口诊断。 */
     int GetChargingPinLevel() {
@@ -285,4 +335,6 @@ public:
         on_charging_status_changed_ = callback;
     }
 };
+
+
 

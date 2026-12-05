@@ -823,10 +823,13 @@ float BpnmdPower::charge_rate_mv_per_min() {
     if (g_chg_count < 2) {
         return 0.0f;
     }
-    const int oldest = (g_chg_head - g_chg_count + kChgRing) % kChgRing;
+    /* 只用"最近两条"（5 分钟）：旧实现用整个环的最老到最新，
+     * 充电后期电压不再上升时仍报出 0.6 mV/min 的旧速率，
+     * 于是"明明没在充"却给出 400 多分钟的 ETA。 */
     const int newest = (g_chg_head - 1 + kChgRing) % kChgRing;
-    const uint32_t dt = g_chg[newest].up_s - g_chg[oldest].up_s;
-    const int dv = g_chg[newest].mv - g_chg[oldest].mv;
+    const int prev = (g_chg_head - 2 + kChgRing) % kChgRing;
+    const uint32_t dt = g_chg[newest].up_s - g_chg[prev].up_s;
+    const int dv = g_chg[newest].mv - g_chg[prev].mv;
     if (dt < 180 || dv <= 0) {
         return 0.0f;
     }

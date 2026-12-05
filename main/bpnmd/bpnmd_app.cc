@@ -46,8 +46,8 @@ static void bpnmd_power_report() {
     }
     const int mv = BpnmdPower::last_voltage_mv();
     auto& model = BpnmdBatteryModel::GetInstance();
-    const bool full_now =
-        charging && (mv - model.charge_offset_mv()) >= model.full_mv() - 20;
+    /* 与 IsFull()/屏幕/语音共用同一个判据（充电平台或到达满电端点） */
+    const bool full_now = model.full_detected();
     /* 与按键报告走同一个 BuildReport，且同样按"稳态屏灭"估算：
      * 屏只在按键后亮 3 秒，5 分钟粒度的放电记录必须看屏灭档，
      * 否则学习样本会被"恰好亮着屏"的样本污染。 */
@@ -67,6 +67,11 @@ static void bpnmd_power_report() {
              BpnmdPower::capacity_est_mah(), BpnmdPower::capacity_mah(),
              model.charge_offset_mv(), (double)BpnmdPower::charge_rate_mv_per_min(),
              rep.charge_minutes, (int)charging);
+    /* 动态 SoC：soc=显示值，ocv=纯查表值，rate=5 分钟窗口速率，pf=充电平台 */
+    ESP_LOGI(TAG, "soc=%d%% ocv=%d%% rate5=%.2fmV/min plateau=%d full=%d",
+             rep.battery_percent, model.soc_ocv(),
+             (double)BpnmdBatteryModel::GetInstance().window_rate_mv_min(),
+             (int)model.plateau(), (int)full_now);
     BpnmdPowerLog::GetInstance().Add(rep.battery_mv, rep.battery_percent, rep.charging,
                                      (uint32_t)(esp_timer_get_time() / 1000000),
                                      /*screen_on=*/false, rep.volume_percent);
