@@ -4,6 +4,7 @@
 #include "button.h"
 #include "config.h"
 #include "power_manager.h"
+#include "bpnmd_jammer.h"
 
 #include "bpnmd/bpnmd_service.h"
 #include "bpnmd/bpnmd_ui.h"
@@ -33,6 +34,8 @@
  * BPNMD 板级定义（引脚 = xingzhi-cube-1.54tft-wifi）
  *  - 屏 / 按钮 / codec / 电源管理
  *  - 按钮直接控制 BpnmdService / BpnmdUi
+ *  - 3 秒内连按两下 BOOT：语音播报（原功能保留）
+ *  - 同时按下 VOL+ 与 VOL-：开/关 2.4 GHz 宽带射频阻塞测试（见 bpnmd_jammer.h）
  *  - 长按 BOOT 3 秒 = 拉低 POWER_CONTROL_PIN 断电
  *
  * 2026-12 修复：按住 POWER 键 9 秒多才开机
@@ -307,10 +310,16 @@ private:
                                      DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
-    /* 双击判定窗口：3 秒内连按两次算一次"双击" */
+    /* 双击判定窗口：3 秒内连按两次算一次“双击” */
     static constexpr int64_t kDoubleWindowUs = 3LL * 1000 * 1000;
-    /* 同一段播报的最小间隔：防止快速双击被 iot_button 拆成两次 OnClick 而播两遍 */
+    /* 双击播报的最小间隔：防止快速双击被 iot_button 拆成两次 OnClick 而播两遍 */
     static constexpr int64_t kSpeakGuardUs = 1500LL * 1000;
+    /* 组合键：VOL+ 与 VOL- 同时按下（先后差 <= 300 ms）触发干扰开关。
+     * 触发后 500 ms 内忽略这两颗键的 OnClick，避免顺手把音量也调了。 */
+    static constexpr int64_t kComboWindowUs = 300LL * 1000;
+    static constexpr int64_t kComboClickSuppressUs = 500LL * 1000;
+    /* 组合键切换去重：避免同一次按下触发两次。 */
+    static constexpr int64_t kToggleGuardUs = 600LL * 1000;
     /* 报告快照复用窗口：要盖住 TTS 合成（约 3 s）与用户听到声音后的反应时间。
      * 第二次（播报）必须复用第一次（显示）那份数据，否则两次采样之间
      * ADC / 迟滞 / 满充锁的变化会让屏幕和语音报出不同数字。
@@ -318,7 +327,16 @@ private:
     static constexpr int64_t kReportReuseUs = 10LL * 1000 * 1000;
     static inline int64_t s_last_press_us = 0;
     static inline int64_t s_last_speak_us = 0;
+    static inline int64_t s_last_toggle_us = 0;
     static inline bool s_double_pending = false;
+    /* 组合键状态 */
+    static inline bool s_vol_up_held = false;
+    static inline bool s_vol_down_held = false;
+    static inline int64_t s_vol_up_at = 0;
+    static inline int64_t s_vol_down_at = 0;
+    static inline int64_t s_combo_until_us = 0;
+    static inline bool s_combo_armed = true;
+    static inline bool s_combo_fired = false;
     static inline BpnmdReport s_last_report{};
     static inline int64_t s_last_report_us = 0;
     /* 长按关机：回调是否已注册 / 关机流程是否已开始。
@@ -400,7 +418,14 @@ private:
      * 做 UI/LVGL/TTS/关机，会把 5 ms 扫描整个拖住：LVGL 锁最长等 30 s、
      * TTS 合成约 3 s、关机要等松手最长 5 s。所以回调只入队，
      * 真正的动作交给这个专用任务（普通任务栈，不占 esp_timer 的 3584 B）。 */
-    enum class BtnCmd : uint8_t { kReport = 0, kReportSpeak, kVolumeUp, kVolumeDown, kShutdown };
+    enum class BtnCmd : uint8_t {
+        kReport = 0,
+        kReportSpeak,
+        kVolumeUp,
+        kVolumeDown,
+        kShutdown,
+        kToggleJammer,
+    };
     static inline QueueHandle_t s_btn_queue = nullptr;
     static inline TaskHandle_t s_btn_task = nullptr;
 
@@ -426,6 +451,9 @@ private:
                 break;
             case BtnCmd::kShutdown:
                 Shutdown();
+                break;
+            case BtnCmd::kToggleJammer:
+                ToggleJammer();
                 break;
             }
         }
@@ -454,6 +482,73 @@ private:
         if (xQueueSend(s_btn_queue, &cmd, 0) != pdTRUE) {
             ESP_LOGW(TAG, "button queue full, cmd %d dropped", (int)cmd);
         }
+    }
+
+    /* VOL+ / VOL- 同时按下（先后差 <= kComboWindowUs）触发干扰开关。
+     * 回调只做状态判断与入队，RF 初始化/停止仍在按键任务里做。 */
+    void OnVolumeKeyDown(bool up) {
+        const int64_t now = esp_timer_get_time();
+        if (up) {
+            s_vol_up_held = true;
+            s_vol_up_at = now;
+        } else {
+            s_vol_down_held = true;
+            s_vol_down_at = now;
+        }
+
+        if (!s_vol_up_held || !s_vol_down_held || !s_combo_armed) {
+            return;
+        }
+        const int64_t delta = (s_vol_up_at >= s_vol_down_at)
+                                  ? (s_vol_up_at - s_vol_down_at)
+                                  : (s_vol_down_at - s_vol_up_at);
+        if (delta > kComboWindowUs) {
+            return;
+        }
+        s_combo_armed = false;
+        s_combo_fired = true;
+        s_combo_until_us = now + kComboClickSuppressUs;
+        ESP_LOGI(TAG, "volume combo: toggle jammer");
+        RequestJammerToggle();
+    }
+
+    void OnVolumeKeyUp(bool up) {
+        if (up) {
+            s_vol_up_held = false;
+        } else {
+            s_vol_down_held = false;
+        }
+        if (s_vol_up_held || s_vol_down_held) {
+            return;
+        }
+        s_combo_armed = true;
+        if (s_combo_fired) {
+            /* 两键都松开后，抑制紧跟着的两次 OnClick（不调音量）。 */
+            s_combo_until_us = esp_timer_get_time() + 200LL * 1000;
+            s_combo_fired = false;
+        }
+    }
+
+    /* 组合键去重后把切换请求投递到按键任务：RF 初始化/停止最多等 1.5 s，
+     * 不能放在 esp_timer 的按键扫描回调里做（会拖住全系统的 5 ms 扫描）。 */
+    void RequestJammerToggle() {
+        const int64_t now = esp_timer_get_time();
+        if (now - s_last_toggle_us < kToggleGuardUs) {
+            return;
+        }
+        s_last_toggle_us = now;
+        PostBtnCmd(BtnCmd::kToggleJammer);
+    }
+
+    void ToggleJammer() {
+        auto& jammer = BpnmdJammer::GetInstance();
+        const bool on = jammer.Toggle();
+        auto& ui = BpnmdUi::GetInstance();
+        ui.ScreenOn();
+        ui.SetJammer(on, jammer.failed());
+        ESP_LOGI(TAG, "jammer %s: failed=%d sweeps=%u ch=%d",
+                 on ? "on" : "off", (int)jammer.failed(),
+                 (unsigned)jammer.sweeps(), jammer.channel());
     }
 
     void StartBtnTask() {
@@ -486,7 +581,7 @@ private:
         });
 
         /* BOOT 单击：只亮屏 + 显示电量/续航
-         * BOOT 双击（3 秒内两次）：显示 + 语音播报 */
+         * BOOT 双击（3 秒内两次）：显示 + 语音播报（保留原功能） */
         boot_button_.OnClick([this]() {
             if (s_double_pending) {
                 s_double_pending = false;
@@ -533,9 +628,25 @@ private:
             }
         }
 
-        volume_up_button_.OnClick([this]() { PostBtnCmd(BtnCmd::kVolumeUp); });
+        volume_up_button_.OnClick([this]() {
+            if (esp_timer_get_time() < s_combo_until_us) {
+                return;   /* 组合键刚触发过：这次松开不调音量 */
+            }
+            PostBtnCmd(BtnCmd::kVolumeUp);
+        });
 
-        volume_down_button_.OnClick([this]() { PostBtnCmd(BtnCmd::kVolumeDown); });
+        volume_down_button_.OnClick([this]() {
+            if (esp_timer_get_time() < s_combo_until_us) {
+                return;
+            }
+            PostBtnCmd(BtnCmd::kVolumeDown);
+        });
+
+        /* 组合键：VOL+ 与 VOL- 同时按下 -> 开关 2.4G 宽带干扰。 */
+        volume_up_button_.OnPressDown([this]() { OnVolumeKeyDown(true); });
+        volume_up_button_.OnPressUp([this]() { OnVolumeKeyUp(true); });
+        volume_down_button_.OnPressDown([this]() { OnVolumeKeyDown(false); });
+        volume_down_button_.OnPressUp([this]() { OnVolumeKeyUp(false); });
     }
 
 public:
@@ -555,6 +666,14 @@ public:
         InitializeButtons();
         /* 按键闸门的逐分支穷举自检：纯计算，串口留"已穷举"的证据 */
         PowerKeySelftest();
+        /* 蓝牙干扰开关的逐分支穷举自检：三信道轮换 / 双击边界 / 状态机 /
+         * 文案。纯计算，不启动射频。 */
+        BpnmdJammer::Selftest();
+#if BPNMD_JAMMER_RF_SELFTEST
+        /* 临时 RF 自检：Start -> 600 ms -> Stop，串口留“真的能开/能停”证据。
+         * 默认 0；本次系统验证构建临时打开。 */
+        BpnmdJammer::RfSelftest();
+#endif
         InitializeSt7789Display();
         /* 注意：不调用 RestoreBrightness()，默认熄屏省电 */
     }

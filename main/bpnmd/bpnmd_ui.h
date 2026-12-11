@@ -31,6 +31,10 @@ public:
     void SetLevel(float level_0_1);
     void SetVolume(int percent);
 
+    /* 音量行右侧的干扰状态：干扰 开 / 关 / 失败。
+     * 只占一行小字，不抢 report_label_ 的位置。 */
+    void SetJammer(bool on, bool failed);
+
     /* BOOT 短按：亮屏 + 显示报告 */
     void ShowReport(int battery_percent, bool charging, int volume_percent, int minutes_left);
 
@@ -73,6 +77,7 @@ private:
     lv_obj_t* root_ = nullptr;
     lv_obj_t* battery_label_ = nullptr;
     lv_obj_t* volume_label_ = nullptr;
+    lv_obj_t* jammer_label_ = nullptr;
     lv_obj_t* level_bar_ = nullptr;
     lv_obj_t* report_label_ = nullptr;
     lv_obj_t* title_label_ = nullptr;

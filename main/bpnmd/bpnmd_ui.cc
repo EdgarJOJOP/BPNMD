@@ -81,6 +81,14 @@ void BpnmdUi::Init(Display* display, Backlight* backlight, bool has_display) {
     lv_label_set_text(volume_label_, "音量 10%");
     lv_obj_align(volume_label_, LV_ALIGN_TOP_LEFT, 12, 92);
 
+    /* 干扰状态放在音量行右侧：20px 字体下“音量 100%”约 120px，
+     * “干扰 开”约 70px，240px 宽度足够，不会和左侧撞车。 */
+    jammer_label_ = lv_label_create(scr);
+    lv_obj_set_style_text_color(jammer_label_, lv_color_hex(0x666666), 0);
+    lv_obj_set_style_text_font(jammer_label_, font, 0);
+    lv_label_set_text(jammer_label_, "蓝牙干扰 关");
+    lv_obj_align(jammer_label_, LV_ALIGN_TOP_RIGHT, -12, 92);
+
     level_bar_ = lv_bar_create(scr);
     lv_obj_set_size(level_bar_, 200, 12);
     lv_obj_align(level_bar_, LV_ALIGN_TOP_MID, 0, 128);
@@ -164,6 +172,20 @@ void BpnmdUi::SetVolume(int percent) {
     SetLabelText(volume_label_, buf);
 }
 
+void BpnmdUi::SetJammer(bool on, bool failed) {
+    if (!has_display_) return;
+    DisplayLockGuard lock(display_);
+
+    const char* text = failed ? "蓝牙干扰 失败" : (on ? "蓝牙干扰 开" : "蓝牙干扰 关");
+    SetLabelText(jammer_label_, text);
+
+    const lv_color_t color = failed ? lv_color_hex(0xE74C3C)
+                             : (on ? lv_color_hex(0x2ECC71) : lv_color_hex(0x666666));
+    lv_obj_set_style_text_color(jammer_label_, color, 0);
+
+    /* 是否亮屏由调用方决定：开机默认开启时不应把屏幕点亮。 */
+}
+
 bool BpnmdUi::ApplyCjkFont(void* data) {
     if (!has_display_ || data == nullptr) {
         return false;
@@ -176,7 +198,8 @@ bool BpnmdUi::ApplyCjkFont(void* data) {
 
     DisplayLockGuard lock(display_);
     cjk_font_ = font;
-    lv_obj_t* labels[] = {title_label_, battery_label_, volume_label_, report_label_, hint_label_};
+    lv_obj_t* labels[] = {title_label_, battery_label_, volume_label_, jammer_label_,
+                          report_label_, hint_label_};
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
         if (labels[i] != nullptr) {
             lv_obj_set_style_text_font(labels[i], font->font(), 0);

@@ -1,4 +1,5 @@
 #include "board.h"
+#include "boards/bpnmd-1.54tft/bpnmd_jammer.h"
 #include "../boards/bpnmd-1.54tft/config.h"
 #include "bpnmd/bpnmd_battery.h"
 #include "bpnmd/bpnmd_selftest.h"
@@ -61,6 +62,14 @@ static void bpnmd_power_report() {
              rep.current_ma, BpnmdPower::scale(),
              model.full_mv(), model.empty_mv(),
              (int)model.learned_full(), (int)model.learned_empty());
+    /* 充电时 BuildReport 的 minutes_left 固定为 -1（设计如此）。这里用
+     * 同一份电压/电量再做一次“假如放电”的纯计算，确认 RF 开启时剩余
+     * 时间估算路径仍能给出正数分钟；不改变实际充电状态。 */
+    const BpnmdReport dis = BpnmdPower::BuildReport(
+        mv, level, svc.volume_percent(), /*charging=*/false, /*full=*/false,
+        /*screen_on=*/false);
+    ESP_LOGI(TAG, "est_check: discharge=%dmin current=%dmA (simulated, real_chg=%d)",
+             dis.minutes_left, dis.current_ma, (int)charging);
     /* 拟合结果：容量/充电偏移/充电速率/充满 ETA，供现场核对 */
     ESP_LOGI(TAG, "fit cap_est=%dmAh cap_cfg=%dmAh chg_off=%dmV rate_chg=%.2fmV/min "
                   "eta_full=%dmin chg=%d",
@@ -291,4 +300,19 @@ extern "C" void bpnmd_app_main() {
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
              (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024));
+
+    /* 默认开机开启三信道宽带干扰（用户要求）：音频/UI 已就绪后再进
+     * RF 测试模式；屏幕状态行写好但不主动亮屏。 */
+    auto& jammer = BpnmdJammer::GetInstance();
+    if (jammer.Start()) {
+        ui.SetJammer(true, false);
+        ESP_LOGI(TAG, "jammer default on (wifi 1/6/13, 9 dBm)");
+    } else {
+        ui.SetJammer(false, true);
+        ESP_LOGE(TAG, "jammer default on failed");
+    }
+
+    /* 干扰开启状态下再采样一次电源动态数据（电压/电量/充电/剩余时间），
+     * 串口留证：确认 RF 发射期间 ADC 与估算仍能正常出数。 */
+    bpnmd_power_report();
 }

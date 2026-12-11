@@ -4,7 +4,9 @@
     "builds": [
         {
             "name": "bpnmd-1.54tft",
-            "sdkconfig_append": []
+            "sdkconfig_append": [
+                "CONFIG_ESP_PHY_ENABLE_CERT_TEST=y"
+            ]
         }
     ]
 }
